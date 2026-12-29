@@ -49,6 +49,8 @@ prost-derive = "0.11.9"
 # feature unification); floor = the tested lockfile version.
 hyper = { version = "0.14.30", features = ["client", "http1"] }
 uuid = { version = "1.4.1", features = ["v4"] }
+# Free disk space, which the standard library can't tell.
+rustix = { version = "0.38", features = ["fs"] }
 chrono = "0.4.19"
 regex = "1.5.4"
 time = "0.3.35"

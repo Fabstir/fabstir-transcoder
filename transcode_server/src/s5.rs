@@ -53,6 +53,17 @@ pub fn download_file(url: &str, path: &str) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// Downloads `url` onto the end of `body`. More than `limit` bytes is an error, so that a
+/// server can't make this hold more than was asked for.
+pub fn download_onto(body: &mut Vec<u8>, url: &str, limit: u64) -> Result<()> {
+    let response = http_client()?.get(url).send()?.error_for_status()?;
+    let count = response.take(limit.saturating_add(1)).read_to_end(body)?;
+    if count as u64 > limit {
+        return Err(anyhow!("the download is longer than {} bytes", limit));
+    }
+    Ok(())
+}
+
 pub async fn upload_video_s5(path: &str) -> Result<String, anyhow::Error> {
     // The tus client and the file hash both block, so keep them off the async workers.
     let path = path.to_owned();

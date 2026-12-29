@@ -6,8 +6,8 @@ use chacha20poly1305::{
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 
-const CHUNK_SIZE: usize = 262144;
-const TAG_SIZE: usize = 16;
+pub(crate) const CHUNK_SIZE: usize = 262144;
+pub(crate) const TAG_SIZE: usize = 16;
 const KEY_SIZE: usize = 32;
 
 /// Reads until `buffer` is full or the input ends. A single `read` may return less
@@ -26,9 +26,9 @@ fn read_chunk<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usi
     Ok(filled)
 }
 
-fn chunk_nonce(chunk_index: u32) -> XNonce {
+pub(crate) fn chunk_nonce(chunk_index: u64) -> XNonce {
     let mut bytes = [0u8; 24];
-    bytes[..4].copy_from_slice(&chunk_index.to_le_bytes());
+    bytes[..8].copy_from_slice(&chunk_index.to_le_bytes());
     XNonce::clone_from_slice(&bytes)
 }
 
@@ -78,7 +78,7 @@ fn encrypt_file_xchacha20_internal<R: Read>(
         buffer[count..length].fill(0);
 
         let ciphertext = cipher
-            .encrypt(&chunk_nonce(chunk_index), &buffer[..length])
+            .encrypt(&chunk_nonce(chunk_index.into()), &buffer[..length])
             .map_err(|e| anyhow!("encryption error: {}", e))?;
 
         output_file.write_all(&ciphertext)?;
@@ -128,7 +128,7 @@ fn decrypt_file_xchacha20_internal<R: Read>(
         }
 
         let plaintext = cipher
-            .decrypt(&chunk_nonce(chunk_index), &buffer[..count])
+            .decrypt(&chunk_nonce(chunk_index.into()), &buffer[..count])
             .map_err(|e| anyhow!("decryption error in chunk {}: {}", chunk_index, e))?;
 
         let length = if chunk_index == last_chunk_index {

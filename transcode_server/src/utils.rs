@@ -96,7 +96,7 @@ pub async fn download_video(url: &str, file_path: &str) -> Result<(), Status> {
 
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 
-fn retry_pause(attempt: u32) -> Duration {
+pub(crate) fn retry_pause(attempt: u32) -> Duration {
     if cfg!(test) {
         Duration::from_millis(1)
     } else {
@@ -131,17 +131,34 @@ pub async fn download_with_retries(url: &str, file_path: &str) -> Result<(), Str
     Err(last_error)
 }
 
+/// Where the portal says which URLs hold a stored file. `blob_hash` is the byte 0x1f and
+/// the BLAKE3 hash, in base64url.
+pub fn locations_url(portal_url: &str, blob_hash: &str) -> String {
+    format!("{}/api/locations/{}?types=5,3", portal_url, blob_hash)
+}
+
+/// The URLs to download and join, in order, from the portal's answer.
+pub fn content_parts(locations: &str) -> anyhow::Result<Vec<String>> {
+    let json_data: JsonData = serde_json::from_str(locations)?;
+
+    // Ensure we have at least one location with parts
+    let mut parts = match json_data.locations.into_iter().next() {
+        Some(location) if !location.parts.is_empty() => location.parts,
+        _ => return Err(anyhow!("No file parts found in metadata")),
+    };
+
+    // Get parts to download (all if only one exists, all except last if multiple exist)
+    if parts.len() > 1 {
+        parts.pop();
+    }
+    Ok(parts)
+}
+
 /// Downloads every part listed in `data` and joins them into `file_path`. Any part
 /// that can't be fetched fails the whole thing: what remains would be a shorter file
 /// that nothing could tell from the real one.
 pub async fn download_and_concat_files(data: String, file_path: String) -> anyhow::Result<()> {
-    let json_data: JsonData = serde_json::from_str(&data)?;
-
-    // Ensure we have at least one location with parts
-    let parts = match json_data.locations.first() {
-        Some(location) if !location.parts.is_empty() => &location.parts,
-        _ => return Err(anyhow!("No file parts found in metadata")),
-    };
+    let content_parts = content_parts(&data)?;
 
     // Create parent directory if it doesn't exist
     if let Some(parent) = Path::new(&file_path).parent() {
@@ -149,13 +166,6 @@ pub async fn download_and_concat_files(data: String, file_path: String) -> anyho
     }
 
     let mut final_file = fs::File::create(&file_path).await?;
-
-    // Get parts to download (all if only one exists, all except last if multiple exist)
-    let content_parts = if parts.len() > 1 {
-        &parts[..parts.len() - 1] // Skip last part only if multiple parts exist
-    } else {
-        &parts[..] // Use all parts if only one exists
-    };
 
     let mut total_bytes_written = 0u64;
     for (index, part) in content_parts.iter().enumerate() {

@@ -164,6 +164,71 @@ pub fn sample_claiming_to_last(claimed_seconds: f64) -> Vec<u8> {
     bytes
 }
 
+/// Three seconds of 160x120 uncompressed video, so that it takes a few chunks.
+pub fn sample_uncompressed_video() -> &'static [u8] {
+    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| {
+        generate(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=160x120:rate=10",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            "y4m",
+        )
+    });
+    &SAMPLE
+}
+
+// ── A film in pieces, as S5.js stores it ────────────────────────────────────
+
+pub struct FilmInPieces {
+    pub list: Vec<u8>,
+    pub pieces: Vec<Vec<u8>>,
+}
+
+/// Written from FORMAT.md, and on purpose without any of the code it tests.
+pub fn cut_into_pieces(film: &[u8], padding: usize, chunks_per_piece: usize) -> FilmInPieces {
+    use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};
+
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let cipher = XChaCha20Poly1305::new(&key.into());
+
+    let mut padded = film.to_vec();
+    padded.resize(film.len() + padding, 0);
+    let mut chunk_number = 0u64;
+    let mut pieces = Vec::new();
+    for content in padded.chunks(262144 * chunks_per_piece) {
+        let mut piece = Vec::new();
+        for chunk in content.chunks(262144) {
+            let mut nonce = [0u8; 24];
+            nonce[..8].copy_from_slice(&chunk_number.to_le_bytes());
+            piece.extend(cipher.encrypt(&nonce.into(), chunk).unwrap());
+            chunk_number += 1;
+        }
+        pieces.push(piece);
+    }
+    let listed: Vec<_> = pieces
+        .iter()
+        .map(|p| serde_json::json!({ "hash": blake3::hash(p).to_hex().as_str(), "size": p.len() }))
+        .collect();
+    let list = serde_json::json!({
+        "size": film.len(),
+        "encryptedSize": pieces.iter().map(Vec::len).sum::<usize>(),
+        "padding": padding,
+        "key": hex::encode(key),
+        "pieces": listed,
+    });
+    FilmInPieces {
+        list: format!("S5.pro/pieces1\n{}", list).into_bytes(),
+        pieces,
+    }
+}
+
 // ── A fake S5 portal ────────────────────────────────────────────────────────
 
 /// A canned reply used once, ahead of whatever the path normally returns.
@@ -172,6 +237,10 @@ pub enum Fault {
     Status(u16),
     /// Promise more bytes than get sent, then hang up.
     CutOff,
+    /// Send these bytes instead of the right ones.
+    Body(Vec<u8>),
+    /// Hold the right answer back until this other path is asked for, or fail.
+    UntilRequested(String),
 }
 
 /// What goes wrong with an upload request.
@@ -270,7 +339,8 @@ impl Portal {
         let Some(request) = read_request(stream) else {
             return;
         };
-        let mut state = state.lock().unwrap();
+        let shared = state;
+        let mut state = shared.lock().unwrap();
         state
             .requests
             .push((request.method.clone(), request.path.clone()));
@@ -339,6 +409,19 @@ impl Portal {
                     .and_then(|queue| queue.pop_front());
                 match fault {
                     Some(Fault::Status(code)) => reply_status(code, "", b"error page"),
+                    Some(Fault::Body(body)) => reply_status(200, "", &body),
+                    Some(Fault::UntilRequested(other)) => {
+                        let body = state.blobs[&request.path].clone();
+                        let mut tries = 0;
+                        while tries < 200 && !state.requests.iter().any(|(_, p)| *p == other) {
+                            drop(state);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            state = shared.lock().unwrap();
+                            tries += 1;
+                        }
+                        let status = if tries < 200 { 200 } else { 504 };
+                        reply_status(status, "", &body)
+                    }
                     Some(Fault::CutOff) => {
                         b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\npartial"
                             .to_vec()

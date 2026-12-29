@@ -305,10 +305,10 @@ A non-200 `status_code` is final, so stop polling and don't expect the job to re
 
 | `status_code` | Meaning | `metadata` |
 |---|---|---|
-| `400` | Bad input. Retrying the same request cannot help. | `Invalid source CID`, `Invalid media formats` |
+| `400` | Bad input. Retrying the same request cannot help. | `Invalid source CID`, `Invalid media formats`, `Invalid list of pieces`, `Unsupported version of the list of pieces` |
 | `499` | Cancelled by a client (see [POST /transcode/{task_id}/cancel](#post-transcodetask_idcancel)). | `Job cancelled` |
 | `404` | This server has no record of the task. It may never have been accepted, it may have ended more than `JOB_RECORD_TTL_SECS` ago, or the server has restarted since. Submit the job again if it is still needed. | `Unknown task` |
-| `500` | Anything else. | `Source download failed`, `Source metadata could not be read`, `Source decryption failed`, `Source could not be stored`, `All formats failed`, `Job timed out`, `Server configuration error`, `Internal error` |
+| `500` | Anything else. | `Source download failed`, `Source metadata could not be read`, `Source decryption failed`, `Source could not be stored`, `Not enough disk space for the source`, `All formats failed`, `Job timed out`, `Server configuration error`, `Internal error` |
 
 ```json
 {
@@ -459,6 +459,15 @@ When `is_encrypted` is `true` (or overridden per-format via the `encrypt` field)
 - Source files are decrypted using **XChaCha20Poly1305** after download
 - Transcoded outputs are encrypted before upload
 - Output CIDs reflect the encrypted content
+
+#### Films in Pieces
+
+A film too large for one S5 upload is stored as several encrypted pieces and a small encrypted list of them. Nothing changes for the client: `source_cid` is the encrypted CID of the list, and `is_encrypted` is `true`. The transcoder recognises a list by its first bytes, `S5.pro/pieces`, and only accepts version 1 (`S5.pro/pieces1`).
+
+- The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space.
+- Pieces are downloaded `PIECES_AT_ONCE` at a time (default: 3) through `/api/locations`, like any encrypted source. Each is checked against its size and BLAKE3 hash, and one that fails is fetched again on its own, up to 5 times.
+- Pieces are held in memory (up to 32 MiB each, `PIECES_AT_ONCE` of them per job) and decrypted straight onto the film, so a film needs its own size in disk space, not twice that. An encrypted source stored as one file still needs twice its size while it is being decrypted.
+- `duration` stays `0.0` and progress stays `0` until the whole film is there. For a very large film that can take many hours, so allow for it in `JOB_DEADLINE_SECS` and in client timeouts.
 
 ### GPU Acceleration
 
@@ -732,6 +741,7 @@ Configure the transcoder via a `.env` file in the `transcode_server/` directory.
 | `MAX_CONCURRENT_TRANSCODES` | Maximum number of transcode jobs processed simultaneously | `3` |
 | `FFMPEG_STALL_TIMEOUT_SECS` | Kill FFmpeg once its media clock has not moved for this long. `0` turns this off. | `900` (15 minutes) |
 | `JOB_DEADLINE_SECS` | Stop a job that has run for this long since it got a slot. Set it above your longest real job. `0` turns this off. | `86400` (24 hours) |
+| `PIECES_AT_ONCE` | How many pieces of one film to download at the same time, from 1 to 16 (see [Films in Pieces](#films-in-pieces)). | `3` |
 | `JOB_RECORD_TTL_SECS` | How long the result of a finished job can still be fetched, before it reads as `404`. Results can contain decryption keys, so keep this as short as your clients allow. | `86400` (24 hours) |
 | `GRPC_ENABLED` | Set to `true` to turn on the gRPC API on port 50051, which has no token check. | off |
 | `NVIDIA_DRIVER_CAPABILITIES` | NVIDIA container capabilities | `compute,utility,video` |

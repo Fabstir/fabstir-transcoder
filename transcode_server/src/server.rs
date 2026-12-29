@@ -19,6 +19,7 @@ mod encrypt_file;
 mod utils;
 use utils::{
     base64url_to_bytes, bytes_to_base64url, download_and_concat_files, download_with_retries,
+    locations_url,
 };
 
 mod transcode_video;
@@ -29,6 +30,7 @@ use transcode_video::{
 
 mod hls_segment;
 mod moderation;
+mod pieces;
 mod shared;
 use shared::LocalFile;
 #[cfg(test)]
@@ -528,7 +530,8 @@ fn required_setting(name: &str) -> std::result::Result<String, JobFailure> {
     })
 }
 
-/// Downloads an encrypted source and decrypts it to `part_path`.
+/// Downloads an encrypted source and decrypts it to `part_path`. If what was stored is a
+/// list of pieces, `part_path` ends up holding the film they make.
 async fn fetch_encrypted_source(
     task_id: &str,
     file_path: &str,
@@ -536,10 +539,7 @@ async fn fetch_encrypted_source(
     part_path: &str,
 ) -> std::result::Result<(), JobFailure> {
     let portal_url = required_setting("PORTAL_ENCRYPT_URL")?;
-    let url = format!(
-        "{}{}{}?types=5,3",
-        portal_url, "/api/locations/", encrypted_cid.blob_hash
-    );
+    let url = locations_url(&portal_url, &encrypted_cid.blob_hash);
     println!("Looking up the parts of an encrypted source: {}", &url);
 
     let metadata_file = LocalFile::file(&format!("{}.{}.meta.part", file_path, task_id));
@@ -582,16 +582,19 @@ async fn fetch_encrypted_source(
     })
     .await;
     match decrypted {
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(_)) => {}
         Ok(Err(error)) => {
             eprintln!("Decryption error: {:?}", error);
-            Err(JobFailure::server("Source decryption failed"))
+            return Err(JobFailure::server("Source decryption failed"));
         }
         Err(error) => {
             eprintln!("Decryption task failed: {:?}", error);
-            Err(JobFailure::server("Source decryption failed"))
+            return Err(JobFailure::server("Source decryption failed"));
         }
     }
+    // Not needed any more, and a film may be about to need the space.
+    drop(ciphertext_file);
+    pieces::replace_list_with_film(&portal_url, part_path).await
 }
 
 /// Gets the source into the cache, unless it's there already. Everything happens under
@@ -2741,6 +2744,7 @@ mod tests {
             include_str!("transcode_video.rs"),
             include_str!("utils.rs"),
             include_str!("encrypt_file.rs"),
+            include_str!("pieces.rs"),
         ];
         let print_of_a_secret = regex::Regex::new(
             r"(?s)(println|eprintln)!\([^;]*?\b(key|key_bytes|encryption_key1|encrypted_cid|encrypted_cid_bytes|cid_encrypted|base64url|source_cid|orig_source_cid|response\.cid)\b[^;]*?\);",
@@ -3012,8 +3016,9 @@ mod tests {
     // ── Whole jobs: real FFmpeg against the fake portal ─────────────────────
 
     use crate::test_support::{
-        fresh_cid, have_ffmpeg, outputs_containing, portal, sample_audio, sample_claiming_to_last,
-        sample_slow_to_encode, sample_video, sources_containing, Fault, UPLOAD_TEST_LOCK,
+        cut_into_pieces, fresh_cid, have_ffmpeg, outputs_containing, portal, sample_audio,
+        sample_claiming_to_last, sample_slow_to_encode, sample_uncompressed_video, sample_video,
+        sources_containing, Fault, FilmInPieces, UPLOAD_TEST_LOCK,
     };
 
     const SMALL: &str =
@@ -4013,6 +4018,14 @@ mod tests {
 
     /// Encrypts `plain` and serves it as a portal would, split into parts.
     fn serve_encrypted_source(plain: &[u8], part_count: usize) -> (String, Vec<String>, String) {
+        serve_padded_source(plain, 0, part_count)
+    }
+
+    fn serve_padded_source(
+        plain: &[u8],
+        padding: usize,
+        part_count: usize,
+    ) -> (String, Vec<String>, String) {
         let dir = std::env::temp_dir().join(format!("enc-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (input, output) = (dir.join("plain"), dir.join("enc"));
@@ -4020,7 +4033,7 @@ mod tests {
         let key = encrypt_file::encrypt_file_xchacha20(
             input.to_str().unwrap().to_string(),
             output.to_str().unwrap().to_string(),
-            0,
+            padding,
         )
         .unwrap();
         let ciphertext = std::fs::read(&output).unwrap();
@@ -4029,11 +4042,16 @@ mod tests {
         let mut blob_hash = [0u8; 32];
         blob_hash[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         let cid = encrypted_cid_for(&key, &blob_hash);
+        let (part_paths, locations_path) = serve_blob(&blob_hash, &ciphertext, part_count);
+        (format!("s5://{}", cid), part_paths, locations_path)
+    }
 
+    /// Serves a stored file in parts, with the location lookup that leads to them.
+    fn serve_blob(blob_hash: &[u8], bytes: &[u8], part_count: usize) -> (Vec<String>, String) {
         let id = Uuid::new_v4();
-        let piece = ciphertext.len() / part_count + 1;
+        let part = bytes.len() / part_count + 1;
         let mut part_paths: Vec<String> = Vec::new();
-        for (i, chunk) in ciphertext.chunks(piece).enumerate() {
+        for (i, chunk) in bytes.chunks(part).enumerate() {
             let path = format!("/parts/{}/{}", id, i);
             portal().serve(&path, chunk);
             part_paths.push(path);
@@ -4046,13 +4064,13 @@ mod tests {
         urls.push(format!("{}/never/requested", portal().url));
         let locations = json!({ "locations": [{ "parts": urls }] }).to_string();
         let mut hash_bytes = vec![0x1f];
-        hash_bytes.extend_from_slice(&blob_hash);
+        hash_bytes.extend_from_slice(blob_hash);
         let locations_path = format!(
             "/api/locations/{}?types=5,3",
             bytes_to_base64url(&hash_bytes)
         );
         portal().serve(&locations_path, locations.as_bytes());
-        (format!("s5://{}", cid), part_paths, locations_path)
+        (part_paths, locations_path)
     }
 
     async fn run_encrypted_job(source: &str) -> JobEnd {
@@ -4270,6 +4288,198 @@ mod tests {
             (end.status_code, end.metadata.as_str()),
             (500, "Source download failed")
         );
+    }
+
+    // ── Films in pieces ─────────────────────────────────────────────────────
+
+    /// Serves a film in pieces, and returns its source CID and the path of each piece.
+    fn serve_film(film: &FilmInPieces) -> (String, Vec<String>) {
+        let paths = film
+            .pieces
+            .iter()
+            .map(|piece| {
+                let (parts, _) = serve_blob(blake3::hash(piece).as_bytes(), piece, 1);
+                parts[0].clone()
+            })
+            .collect();
+        (serve_list(&film.list), paths)
+    }
+
+    fn serve_list(list: &[u8]) -> String {
+        serve_padded_source(list, 100, 1).0
+    }
+
+    /// Fetches an encrypted source as a job would, and returns what ends up in the
+    /// cache. Nothing else may be left there.
+    async fn fetch_encrypted(source: &str) -> std::result::Result<Vec<u8>, JobFailure> {
+        let cid = source.trim_start_matches("s5://");
+        let path = source_file_path(cid, true);
+        let parsed = parse_encrypted_cid(cid).unwrap();
+        let fetched = fetch_source(&fresh_task_id(), &path, cid, "s5", Some(&parsed)).await;
+        let bytes = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes.is_ok(), fetched.is_ok());
+        let stem = path.rsplit('/').next().unwrap();
+        assert!(sources_containing(stem).is_empty(), "files left behind");
+        fetched.map(|()| bytes.unwrap())
+    }
+
+    fn some_film(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn test_a_film_in_pieces_is_put_back_together() {
+        let film = some_film(5 * 262144 + 1000);
+        let (source, pieces) = serve_film(&cut_into_pieces(&film, 700, 2));
+        assert_eq!(pieces.len(), 3);
+
+        assert!(fetch_encrypted(&source).await.unwrap() == film);
+
+        for piece in &pieces {
+            assert_eq!(portal().requests_for(piece), 1);
+        }
+    }
+
+    /// The first piece only arrives once the third is asked for, so this can't work one
+    /// piece at a time, and the pieces arrive out of order.
+    #[tokio::test]
+    async fn test_several_pieces_download_at_once_and_still_join_in_order() {
+        let film = some_film(6 * 262144 + 1000);
+        let (source, pieces) = serve_film(&cut_into_pieces(&film, 700, 1));
+        portal().fail_next(&pieces[0], Fault::UntilRequested(pieces[2].clone()));
+
+        assert!(fetch_encrypted(&source).await.unwrap() == film);
+
+        for piece in &pieces {
+            assert_eq!(portal().requests_for(piece), 1);
+        }
+    }
+
+    /// Going back to the start for one bad piece would cost another 90 GB.
+    #[tokio::test]
+    async fn test_only_the_piece_that_failed_is_fetched_again() {
+        let film = some_film(5 * 262144 + 1000);
+        let cut = cut_into_pieces(&film, 700, 2);
+        let (source, pieces) = serve_film(&cut);
+        let mut damaged = cut.pieces[1].clone();
+        damaged[300_000] ^= 1;
+        let too_long = [&cut.pieces[1][..], b"more"].concat();
+        for fault in [
+            Fault::Status(503),
+            Fault::CutOff,
+            Fault::Body(damaged),
+            Fault::Body(too_long),
+        ] {
+            portal().fail_next(&pieces[1], fault);
+        }
+
+        assert!(fetch_encrypted(&source).await.unwrap() == film);
+
+        let requests: Vec<usize> = pieces.iter().map(|p| portal().requests_for(p)).collect();
+        assert_eq!(requests, [1, 5, 1]);
+    }
+
+    #[tokio::test]
+    async fn test_a_piece_that_stays_damaged_or_missing_fails_the_film() {
+        let cut = cut_into_pieces(&some_film(6 * 262144), 0, 1);
+        let mut damaged = cut.pieces[1].clone();
+        damaged[0] ^= 1;
+        let shorter = damaged[..damaged.len() - 1].to_vec();
+        for bad in [damaged, shorter] {
+            let (source, pieces) = serve_film(&cut);
+            portal().serve(&pieces[1], &bad);
+            assert_eq!(
+                fetch_encrypted(&source).await.unwrap_err(),
+                JobFailure::server("Source download failed")
+            );
+            assert_eq!(
+                portal().requests_for(&pieces[1]),
+                pieces::PIECE_ATTEMPTS as usize
+            );
+            assert_eq!(portal().requests_for(&pieces[5]), 0, "no point going on");
+        }
+
+        // Only the list was ever stored.
+        let cut = cut_into_pieces(&some_film(3 * 262144), 0, 1);
+        assert_eq!(
+            fetch_encrypted(&serve_list(&cut.list)).await.unwrap_err(),
+            JobFailure::server("Source download failed")
+        );
+    }
+
+    /// Each piece is the one the list asks for, so only decryption can tell.
+    #[tokio::test]
+    async fn test_a_list_with_its_pieces_swapped_fails_to_decrypt() {
+        let mut cut = cut_into_pieces(&some_film(3 * 262144), 0, 1);
+        let text = String::from_utf8(cut.list.clone()).unwrap();
+        let (first_line, json) = text.split_once('\n').unwrap();
+        let mut json: Value = serde_json::from_str(json).unwrap();
+        json["pieces"].as_array_mut().unwrap().swap(0, 1);
+        cut.list = format!("{}\n{}", first_line, json).into_bytes();
+        assert_eq!(
+            fetch_encrypted(&serve_film(&cut).0).await.unwrap_err(),
+            JobFailure::server("Source decryption failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_list_of_another_version_is_refused() {
+        let mut cut = cut_into_pieces(&some_film(1000), 0, 1);
+        cut.list[13] = b'2';
+        let (source, pieces) = serve_film(&cut);
+        assert_eq!(
+            fetch_encrypted(&source).await.unwrap_err(),
+            JobFailure::bad_input("Unsupported version of the list of pieces")
+        );
+        assert_eq!(portal().requests_for(&pieces[0]), 0);
+    }
+
+    /// Finding out after hours of downloading would be a waste of them, and a full disk
+    /// takes the other jobs down as well.
+    #[tokio::test]
+    async fn test_a_film_with_no_room_on_the_disk_is_refused_before_downloading() {
+        let storage = &crate::test_support::storage().sources;
+        let free = pieces::free_space(storage).expect("free space");
+        let content = 127 * 262144_u64; // of one piece
+        let count = free / content + 1000;
+        let piece = 127 * (262144 + 16);
+        let hash = blake3::hash(Uuid::new_v4().as_bytes());
+        let listed = json!({ "hash": hash.to_hex().as_str(), "size": piece });
+        let list = json!({
+            "size": count * content,
+            "encryptedSize": count * piece,
+            "padding": 0,
+            "key": "ab".repeat(32),
+            "pieces": vec![listed; count as usize],
+        });
+        let source = serve_list(format!("S5.pro/pieces1\n{}", list).as_bytes());
+        let (_, lookup) = serve_blob(hash.as_bytes(), b"piece", 1);
+
+        assert_eq!(
+            fetch_encrypted(&source).await.unwrap_err(),
+            JobFailure::server("Not enough disk space for the source")
+        );
+        assert_eq!(portal().requests_for(&lookup), 0);
+    }
+
+    #[tokio::test]
+    async fn test_a_film_in_pieces_is_transcoded_and_not_kept() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let cut = cut_into_pieces(sample_uncompressed_video(), 6000, 1);
+        assert!(cut.pieces.len() > 2);
+        let (source, _) = serve_film(&cut);
+
+        let end = run_encrypted_job(&source).await;
+
+        assert_eq!(end.status_code, 200, "{}", end.metadata);
+        assert_eq!(published_cids(&end.metadata).len(), 1);
+        assert!((end.duration - 3.0).abs() < 0.2, "{}", end.duration);
+        let cached = source_file_path(source.trim_start_matches("s5://"), true);
+        assert!(sources_containing(cached.rsplit('/').next().unwrap()).is_empty());
     }
 
     /// The whole loop: what gets uploaded decrypts, with the key in the published
@@ -4576,6 +4786,7 @@ mod tests {
             ("s5.rs", include_str!("s5.rs"), 0),
             ("encrypt_file.rs", include_str!("encrypt_file.rs"), 0),
             ("hls_segment.rs", include_str!("hls_segment.rs"), 0),
+            ("pieces.rs", include_str!("pieces.rs"), 0),
             // The storage path, which main checks before starting, and two regexes
             // written in the source.
             ("transcode_video.rs", include_str!("transcode_video.rs"), 3),

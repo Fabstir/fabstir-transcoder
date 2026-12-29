@@ -2584,6 +2584,7 @@ dependencies = [
  "prost-types",
  "regex",
  "reqwest",
+ "rustix",
  "sanitize-filename",
  "serde",
  "serde_derive",
