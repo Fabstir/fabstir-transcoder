@@ -64,17 +64,44 @@ pub fn mark_finished(task_id: &str) {
     progress_list.fill(Some(100));
 }
 
+/// How much of a job's progress, in percent, the download of a film in pieces takes up.
+/// The node bills by progress, so this is agreed with it and has to stay fixed.
+const DOWNLOAD_SHARE: i32 = 10;
+
+/// The progress made by downloading, for the jobs whose download counts.
+static DOWNLOAD_PROGRESS: Lazy<Mutex<HashMap<String, i32>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn download_progress() -> MutexGuard<'static, HashMap<String, i32>> {
+    DOWNLOAD_PROGRESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Counts the download as the first part of the job. Transcoding then only moves the rest.
+pub fn update_download_progress(task_id: &str, done: usize, total: usize) {
+    let progress = done.min(total) * DOWNLOAD_SHARE as usize / total.max(1);
+    download_progress().insert(task_id.to_string(), progress as i32);
+}
+
 pub fn forget_progress(task_id: &str) {
+    download_progress().remove(task_id);
     progress_map().remove(task_id);
 }
 
 /// Calculates the overall progress for a given task by averaging the progress values stored in
-/// `PROGRESS_MAP`. Returns 0 if the task ID is not found or if there are no progress values.
+/// `PROGRESS_MAP`, after the share of the download if that counts. Returns 0 if the task ID is not found or if there are no progress values.
 ///
 /// # Arguments
 /// * `task_id` - The identifier for the task whose progress is being calculated.
 ///
 pub fn calculate_overall_progress(task_id: &str) -> i32 {
+    let transcoded = transcoding_progress(task_id);
+    match download_progress().get(task_id) {
+        Some(downloaded) => downloaded + transcoded * (100 - DOWNLOAD_SHARE) / 100,
+        None => transcoded,
+    }
+}
+
+fn transcoding_progress(task_id: &str) -> i32 {
     let progress_map = progress_map();
     if let Some(progress_list) = progress_map.get(task_id) {
         let sum: i32 = progress_list.iter().filter_map(|&p| p).sum();
@@ -244,6 +271,31 @@ mod tests {
 
         mark_finished(&task);
         assert_eq!(calculate_overall_progress(&task), 100);
+    }
+
+    /// Counted in pieces, so that a slow download takes no larger share than a fast one.
+    #[test]
+    fn test_a_download_is_the_first_tenth_of_its_job() {
+        let task = fresh_task();
+        update_progress(&task, 0, 0);
+        for (done, overall) in [(0, 0), (12, 0), (13, 1), (64, 5), (126, 9), (127, 10)] {
+            update_download_progress(&task, done, 127);
+            assert_eq!(calculate_overall_progress(&task), overall, "{}", done);
+        }
+        for (encoded, overall) in [(0, 10), (50, 55), (99, 99), (100, 99)] {
+            update_progress(&task, 0, encoded);
+            assert_eq!(calculate_overall_progress(&task), overall, "{}", encoded);
+        }
+        mark_finished(&task);
+        assert_eq!(calculate_overall_progress(&task), 100);
+
+        forget_progress(&task);
+        update_progress(&task, 0, 50);
+        assert_eq!(
+            calculate_overall_progress(&task),
+            50,
+            "nothing is left of it"
+        );
     }
 
     #[test]

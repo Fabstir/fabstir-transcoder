@@ -296,7 +296,7 @@ GET /get_transcoded/{task_id}  -> progress: 100, duration: 125.5, metadata: "[..
 ```
 
 - Poll until `status_code != 200` (failed) or `progress == 100` (finished). Check `status_code` first, because `progress` is not meaningful on a failed job.
-- `duration` is `0.0` until the source has been downloaded and probed. It then holds still until the job finishes, when it becomes the measured length. For an honest file the two differ by milliseconds. A real difference is logged as `DURATION MISMATCH`.
+- `duration` is `0.0` until the source has been downloaded and probed (a [film in pieces](#films-in-pieces) can report it sooner). It then holds still until the job finishes, when it becomes the measured length. For an honest file the two differ by milliseconds. A real difference is logged as `DURATION MISMATCH`.
 - `metadata` is `"Transcoding in progress"` (a plain string, not JSON) until the job completes
 
 #### Failed Jobs
@@ -467,7 +467,9 @@ A film too large for one S5 upload is stored as several encrypted pieces and a s
 - The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space.
 - Pieces are downloaded `PIECES_AT_ONCE` at a time (default: 3) through `/api/locations`, like any encrypted source. Each is checked against its size and BLAKE3 hash, and one that fails is fetched again on its own, up to 5 times.
 - Pieces are held in memory (up to 32 MiB each, `PIECES_AT_ONCE` of them per job) and decrypted straight onto the film, so a film needs its own size in disk space, not twice that. An encrypted source stored as one file still needs twice its size while it is being decrypted.
-- `duration` stays `0.0` and progress stays `0` until the whole film is there. For a very large film that can take many hours, so allow for it in `JOB_DEADLINE_SECS` and in client timeouts.
+- The download is the first 10% of the job's progress, counted in pieces and not in time. Transcoding is the other 90%. For all other sources, progress only counts transcoding.
+- `duration` is reported from the start of the download if the list has the optional field `duration` (seconds). Otherwise it is read from the first piece, which works for Matroska and for MP4 files with their header first. If neither works it stays `0.0` until the whole film is there.
+- A download of a very large film can take many hours, so allow for it in `JOB_DEADLINE_SECS` and in client timeouts.
 
 ### GPU Acceleration
 

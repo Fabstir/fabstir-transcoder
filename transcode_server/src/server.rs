@@ -116,7 +116,11 @@ fn mark_job_ended(task_id: &str) {
         .ended_at = Some(Instant::now());
 }
 
+/// Keeps what is already known if there's nothing better.
 fn set_source_duration(task_id: &str, duration: f64) {
+    if duration <= 0.0 {
+        return;
+    }
     if let Some(record) = job_records().get_mut(task_id) {
         record.source_duration = duration;
     }
@@ -594,7 +598,7 @@ async fn fetch_encrypted_source(
     }
     // Not needed any more, and a film may be about to need the space.
     drop(ciphertext_file);
-    pieces::replace_list_with_film(&portal_url, part_path).await
+    pieces::replace_list_with_film(task_id, &portal_url, part_path).await
 }
 
 /// Gets the source into the cache, unless it's there already. Everything happens under
@@ -3018,7 +3022,7 @@ mod tests {
     use crate::test_support::{
         cut_into_pieces, fresh_cid, have_ffmpeg, outputs_containing, portal, sample_audio,
         sample_claiming_to_last, sample_slow_to_encode, sample_uncompressed_video, sample_video,
-        sources_containing, Fault, FilmInPieces, UPLOAD_TEST_LOCK,
+        sample_with_its_header_first, sources_containing, Fault, FilmInPieces, UPLOAD_TEST_LOCK,
     };
 
     const SMALL: &str =
@@ -4461,6 +4465,100 @@ mod tests {
             JobFailure::server("Not enough disk space for the source")
         );
         assert_eq!(portal().requests_for(&lookup), 0);
+    }
+
+    /// Runs a job whose last piece is held back for a while, and returns what it reports
+    /// once all the others are in, and every progress seen until the end.
+    async fn watch_download(cut: &FilmInPieces) -> ((i32, f64), Vec<i32>, JobEnd) {
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let (source, pieces) = serve_film(cut);
+        let last = pieces.last().unwrap();
+        portal().fail_next(last, Fault::UntilRequested("/never".to_string()));
+        let id = fresh_task_id();
+        register_job(&id);
+        let job = tokio::spawn(supervise(
+            id.clone(),
+            LONG_DEADLINE,
+            process_single_job(
+                id.clone(),
+                source,
+                SMALL.to_string(),
+                true,
+                false,
+                0,
+                GateMode::Off,
+                Box::new(StubModerationClient {
+                    outcome: ModerationOutcome::Cleared,
+                }),
+            ),
+        ));
+        let expected = ((pieces.len() - 1) * 10 / pieces.len()) as i32;
+        let mut during = (0, 0.0);
+        let mut seen = Vec::new();
+        while !job.is_finished() {
+            let progress = shared::calculate_overall_progress(&id);
+            if portal().requests_for(last) == 1 && during.0 != expected {
+                during = (progress, job_status(&id).await.2);
+            }
+            seen.push(progress);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (status_code, metadata, duration) = job_status(&id).await;
+        let end = JobEnd {
+            progress: shared::calculate_overall_progress(&id),
+            id,
+            status_code,
+            metadata,
+            duration,
+        };
+        (during, seen, end)
+    }
+
+    /// The node bills from the length and the progress, and can prove nothing during a
+    /// download that shows neither.
+    #[tokio::test]
+    async fn test_a_download_reports_the_listed_length_and_its_progress() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let mut cut = cut_into_pieces(sample_uncompressed_video(), 0, 1);
+        let text = String::from_utf8(cut.list.clone()).unwrap();
+        cut.list = text.replacen('{', r#"{"duration":3.5,"#, 1).into_bytes();
+        let count = cut.pieces.len();
+
+        let (during, seen, end) = watch_download(&cut).await;
+
+        assert_eq!(during, (((count - 1) * 10 / count) as i32, 3.5));
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{:?}", seen);
+        assert_eq!((end.status_code, end.progress), (200, 100));
+        assert!((end.duration - 3.0).abs() < 0.2, "billed as measured");
+    }
+
+    /// Until S5.js lists the length, most films still say it at their start.
+    #[tokio::test]
+    async fn test_a_download_finds_the_length_in_the_first_piece() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let cut = cut_into_pieces(sample_with_its_header_first(), 0, 1);
+        assert!(cut.pieces.len() > 2);
+        let (during, _, end) = watch_download(&cut).await;
+        assert!((during.1 - 10.0).abs() < 0.2, "{:?}", during);
+        assert_eq!(end.status_code, 200, "{}", end.metadata);
+    }
+
+    /// For a format without a header, ffprobe guesses from the size of the file, and only
+    /// a part of it is there.
+    #[tokio::test]
+    async fn test_a_length_guessed_from_part_of_a_film_is_not_reported() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let cut = cut_into_pieces(sample_uncompressed_video(), 0, 1);
+        let (during, _, end) = watch_download(&cut).await;
+        assert!(during.0 > 0);
+        assert_eq!(during.1, 0.0);
+        assert!((end.duration - 3.0).abs() < 0.2);
     }
 
     #[tokio::test]

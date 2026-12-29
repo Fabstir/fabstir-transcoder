@@ -182,6 +182,35 @@ pub fn sample_uncompressed_video() -> &'static [u8] {
     &SAMPLE
 }
 
+/// Ten seconds of MP4 as most films for streaming are: the length comes first. Several
+/// chunks long.
+pub fn sample_with_its_header_first() -> &'static [u8] {
+    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| {
+        generate(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=10:size=320x240:rate=25",
+                "-c:v",
+                "libx264",
+                "-b:v",
+                "2M",
+                "-minrate",
+                "2M",
+                "-maxrate",
+                "2M",
+                "-bufsize",
+                "1M",
+                "-movflags",
+                "+faststart",
+            ],
+            "mp4",
+        )
+    });
+    &SAMPLE
+}
+
 // ── A film in pieces, as S5.js stores it ────────────────────────────────────
 
 pub struct FilmInPieces {

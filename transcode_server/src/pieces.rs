@@ -4,6 +4,8 @@
 
 use crate::encrypt_file::{chunk_nonce, CHUNK_SIZE, TAG_SIZE};
 use crate::s5::download_onto;
+use crate::shared;
+use crate::transcode_video::duration_from_header;
 use crate::utils::{bytes_to_base64url, content_parts, locations_url, retry_pause};
 use crate::JobFailure;
 
@@ -40,6 +42,9 @@ struct ListJson {
     padding: u64,
     key: String,
     pieces: Vec<PieceJson>,
+    /// Any JSON value, so that an unusable one doesn't cost the film.
+    #[serde(default)]
+    duration: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +62,8 @@ struct Piece {
 /// Has no `Debug`, so that the key can't end up in a log by accident.
 struct PieceList {
     size: u64,
+    /// The length of the film in seconds, where the list says.
+    duration: Option<f64>,
     key: [u8; 32],
     pieces: Vec<Piece>,
 }
@@ -127,6 +134,10 @@ fn parse_list(file: &[u8]) -> Result<PieceList, JobFailure> {
 
     Ok(PieceList {
         size: list.size,
+        duration: list
+            .duration
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
         key,
         pieces,
     })
@@ -258,7 +269,11 @@ async fn blocking<T: Send + 'static>(
 
 /// If the decrypted file at `path` is a list of pieces, puts the film in its place. Any
 /// other file is a film already, and stays as it is.
-pub(crate) async fn replace_list_with_film(portal_url: &str, path: &str) -> Result<(), JobFailure> {
+pub(crate) async fn replace_list_with_film(
+    task_id: &str,
+    portal_url: &str,
+    path: &str,
+) -> Result<(), JobFailure> {
     let list_path = path.to_string();
     let file = blocking(move || {
         read_list(&list_path).map_err(|e| {
@@ -287,6 +302,13 @@ pub(crate) async fn replace_list_with_film(portal_url: &str, path: &str) -> Resu
         JobFailure::server("Source could not be stored")
     })?;
     let mut writer = FilmWriter::new(film, &list);
+
+    // The node bills by length and progress, and can prove nothing without them. A
+    // download that showed neither could outlast the time a session has between proofs.
+    let mut duration = list.duration;
+    crate::set_source_duration(task_id, duration.unwrap_or(0.0));
+    shared::update_download_progress(task_id, 0, count);
+
     let started = std::time::Instant::now();
     let at_once = pieces_at_once(crate::env_u64("PIECES_AT_ONCE", DEFAULT_PIECES_AT_ONCE));
     // `buffered` hands them over in the order of the list, whichever arrives first.
@@ -298,6 +320,11 @@ pub(crate) async fn replace_list_with_film(portal_url: &str, path: &str) -> Resu
         let bytes = bytes?;
         writer = blocking(move || writer.add(&bytes).map(|()| writer)).await?;
         fetched += 1;
+        if fetched == 1 && duration.is_none() {
+            duration = duration_from_header(path).await;
+            crate::set_source_duration(task_id, duration.unwrap_or(0.0));
+        }
+        shared::update_download_progress(task_id, fetched, count);
         if fetched % 100 == 0 || fetched == count {
             println!(
                 "Fetched {} of {} pieces in {} s, {} at a time",
@@ -391,6 +418,24 @@ mod tests {
         json["title"] = json!("later version");
         json["pieces"][0]["note"] = json!([1, 2]);
         accepted(parse_json(&json));
+    }
+
+    /// S5.js doesn't send it yet, and a film can do without, so a bad one isn't an error.
+    #[test]
+    fn test_the_length_of_the_film_is_optional() {
+        assert_eq!(accepted(parse_list(SAMPLE.as_bytes())).duration, None);
+        for (given, read) in [
+            (json!(2), Some(2.0)),
+            (json!(7199.96), Some(7199.96)),
+            (json!(0), None),
+            (json!(-5), None),
+            (Value::Null, None),
+            (json!("two hours"), None),
+        ] {
+            let mut json = sample_json();
+            json["duration"] = given.clone();
+            assert_eq!(accepted(parse_json(&json)).duration, read, "{}", given);
+        }
     }
 
     /// 90 GB is past what 32 bits can count, in the film and in its encrypted size.

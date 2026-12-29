@@ -189,6 +189,20 @@ pub async fn get_video_duration(file_path: &str) -> Result<f64, String> {
     }
 }
 
+/// The duration in the header of a film that is still being downloaded. Only MP4 and
+/// Matroska: for formats without one, ffprobe guesses from the size of the file.
+pub async fn duration_from_header(file_path: &str) -> Option<f64> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-show_entries", "format=format_name"])
+        .args(["-of", "default=noprint_wrappers=1:nokey=1", file_path]);
+    let output = run_probe(cmd, PROBE_TIMEOUT).await.ok()?;
+    let format = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() || !(format.contains("mp4") || format.contains("matroska")) {
+        return None;
+    }
+    get_video_duration(file_path).await.ok()
+}
+
 /// Reads FFmpeg's media clock from a line of its output, in seconds: `out_time=` from
 /// `-progress`, or `time=` from a status report.
 fn parse_media_time(line: &str) -> Option<f64> {
@@ -620,6 +634,22 @@ fn has_cpu_used_option(vcodec: &str) -> bool {
     vcodec == "libaom-av1" || vcodec.starts_with("libvpx")
 }
 
+/// A keyframe at the start of every HLS segment, and nowhere else. Players can only start
+/// at a keyframe: a segment without one at its start can't be jumped to, and Apple's
+/// players expect one in each.
+///
+/// `-g` is only there to keep the encoder from adding its own keyframes, by default every
+/// 250 frames, which is less than a segment at 50 fps.
+fn add_segment_keyframes(cmd: &mut Command, vcodec: Option<&str>, seconds: u32) {
+    let times = format!("expr:gte(t,n_forced*{})", seconds);
+    cmd.args(["-force_key_frames", &times, "-g", "9999"]);
+    if vcodec.map_or(false, is_nvenc) {
+        // Without it NVENC makes frames that look the same but aren't keyframes, and the
+        // whole video becomes one segment (seen on host2 with av1_nvenc).
+        cmd.args(["-forced-idr", "1"]);
+    }
+}
+
 /// Append the output: an HLS playlist with its segments, or a single file. MUST come
 /// after all the options that apply to it.
 fn add_output(cmd: &mut Command, file_name: &str, format: &VideoFormat) -> Result<(), Status> {
@@ -627,7 +657,11 @@ fn add_output(cmd: &mut Command, file_name: &str, format: &VideoFormat) -> Resul
         let hls_dir = hls_output_dir(file_name);
         std::fs::create_dir_all(&hls_dir)
             .map_err(|e| Status::new(Code::Internal, format!("Failed to create HLS dir: {}", e)))?;
-        let hls_time = format.hls_time.unwrap_or(6).to_string();
+        let seconds = format.hls_time.filter(|t| *t > 0).unwrap_or(6);
+        add_segment_keyframes(cmd, format.vcodec.as_deref(), seconds);
+        // FFmpeg cuts at the first keyframe from this time on. A millisecond early, so that
+        // rounding can't make a keyframe miss its cut and join two segments.
+        let hls_time = format!("{}.999", seconds - 1);
         cmd.args([
             "-f",
             "hls",
@@ -635,8 +669,6 @@ fn add_output(cmd: &mut Command, file_name: &str, format: &VideoFormat) -> Resul
             &hls_time,
             "-hls_segment_type",
             "fmp4",
-            "-hls_flags",
-            "+split_by_time",
             "-hls_list_size",
             "0",
             "-hls_playlist_type",
@@ -2020,6 +2052,139 @@ mod tests {
         let json = r#"{"id": 1, "ext": "mp4", "hls": false}"#;
         let format: VideoFormat = serde_json::from_str(json).unwrap();
         assert_eq!(format.hls.unwrap_or(false), false);
+    }
+
+    fn hls_args(json: &str) -> Vec<String> {
+        crate::test_support::storage();
+        let format = get_video_format_from_str(json).unwrap();
+        let mut cmd = Command::new("ffmpeg");
+        let name = format!("args-{}", uuid::Uuid::new_v4());
+        add_output(&mut cmd, &name, &format).unwrap();
+        let _ = std::fs::remove_dir_all(hls_output_dir(&name));
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn value_of<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        let at = args.iter().position(|a| a == name)?;
+        args.get(at + 1).map(String::as_str)
+    }
+
+    /// Without `-forced-idr` NVENC turned a whole video into one segment. There is no
+    /// NVENC where tests run, so this is all that guards it.
+    #[test]
+    fn test_nvenc_is_told_to_make_real_keyframes() {
+        for (vcodec, needed) in [
+            ("av1_nvenc", true),
+            ("h264_nvenc", true),
+            ("libx264", false),
+        ] {
+            let args = hls_args(&format!(
+                r#"{{"id":1,"ext":"mp4","hls":true,"vcodec":"{}"}}"#,
+                vcodec
+            ));
+            let expected = needed.then_some("1");
+            assert_eq!(value_of(&args, "-forced-idr"), expected, "{}", vcodec);
+        }
+    }
+
+    #[test]
+    fn test_segment_length_follows_the_request_and_zero_means_the_default() {
+        for (asked, forced, cut) in [
+            ("", "n_forced*6)", "5.999"),
+            (r#","hls_time":0"#, "n_forced*6)", "5.999"),
+            (r#","hls_time":1"#, "n_forced*1)", "0.999"),
+            (r#","hls_time":4"#, "n_forced*4)", "3.999"),
+        ] {
+            let args = hls_args(&format!(r#"{{"id":1,"ext":"mp4","hls":true{}}}"#, asked));
+            assert!(value_of(&args, "-force_key_frames")
+                .unwrap()
+                .contains(forced));
+            assert_eq!(value_of(&args, "-hls_time"), Some(cut));
+        }
+        let plain = hls_args(r#"{"id":1,"ext":"mp4","vcodec":"libx264"}"#);
+        assert_eq!(value_of(&plain, "-force_key_frames"), None, "single files");
+    }
+
+    /// Runs a real encode with the arguments of a real job, and looks at every segment:
+    /// (how many keyframes, is the first frame one), and its length in the playlist.
+    fn encode_segments(input: &[&str], seconds: u32) -> Vec<(usize, bool, f64)> {
+        crate::test_support::storage();
+        let name = format!("segments-{}", uuid::Uuid::new_v4());
+        let json = format!(
+            r#"{{"id":1,"ext":"mp4","hls":true,"vcodec":"libx264","hls_time":{}}}"#,
+            seconds
+        );
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-nostdin"]).args(input);
+        cmd.args(["-c:v", "libx264", "-preset", "veryfast"]);
+        cmd.args(["-map", "0:v:0?", "-map", "0:a:0?"]);
+        add_output(&mut cmd, &name, &get_video_format_from_str(&json).unwrap()).unwrap();
+        assert!(cmd.status().unwrap().success());
+
+        let dir = hls_output_dir(&name);
+        let playlist = format!("{}/playlist.m3u8", dir);
+        let parsed = crate::hls_segment::parse_hls_playlist(&playlist).unwrap();
+        let init = std::fs::read(format!("{}/init.mp4", dir)).unwrap();
+        let mut found = Vec::new();
+        for (file, length) in parsed.segments {
+            let joined = format!("{}/joined.mp4", dir);
+            let segment = std::fs::read(format!("{}/{}", dir, file)).unwrap();
+            std::fs::write(&joined, [&init[..], &segment[..]].concat()).unwrap();
+            let out = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+                .args(["packet=flags", "-of", "csv=p=0", &joined])
+                .output()
+                .unwrap();
+            let flags = String::from_utf8(out.stdout).unwrap();
+            let keys: Vec<bool> = flags.lines().map(|l| l.starts_with('K')).collect();
+            let count = keys.iter().filter(|k| **k).count();
+            found.push((count, keys.first() == Some(&true), length));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        found
+    }
+
+    /// Found by the Fabstir v2 developer: segments were cut by time, with a keyframe only
+    /// every 250 frames, so most of them couldn't be started from.
+    #[test]
+    fn test_every_segment_starts_with_its_only_keyframe() {
+        if !crate::test_support::have_ffmpeg() {
+            return;
+        }
+        for rate in [
+            "24000/1001",
+            "24",
+            "25",
+            "30000/1001",
+            "30",
+            "50",
+            "60000/1001",
+            "60",
+        ] {
+            let source = format!("testsrc2=size=64x36:rate={}:duration=20", rate);
+            let segments = encode_segments(&["-f", "lavfi", "-i", &source], 6);
+            assert_eq!(segments.len(), 4, "{} fps: {:?}", rate, segments);
+            for (count, first, length) in &segments[..3] {
+                assert!(*first && *count == 1, "{} fps: {:?}", rate, segments);
+                assert!((length - 6.0).abs() < 0.05, "{} fps: {:?}", rate, segments);
+            }
+            assert!(segments[3].1, "{} fps: {:?}", rate, segments);
+        }
+    }
+
+    /// Cutting by time looks right in a short video. Then the cuts drift away from the
+    /// keyframes, a frame at a time.
+    #[test]
+    fn test_segments_of_a_longer_video_still_start_with_a_keyframe() {
+        if !crate::test_support::have_ffmpeg() {
+            return;
+        }
+        let source = "testsrc2=size=64x36:rate=50:duration=40";
+        let segments = encode_segments(&["-f", "lavfi", "-i", source], 1);
+        assert_eq!(segments.len(), 40);
+        assert!(segments.iter().all(|s| s.0 == 1 && s.1), "{:?}", segments);
     }
 
     #[test]
