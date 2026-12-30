@@ -189,18 +189,29 @@ pub async fn get_video_duration(file_path: &str) -> Result<f64, String> {
     }
 }
 
-/// The duration in the header of a film that is still being downloaded. Only MP4 and
-/// Matroska: for formats without one, ffprobe guesses from the size of the file.
+/// The duration in the header of a film that is still being downloaded, or `None` if the
+/// header doesn't say. ffprobe then answers with a guess from the part that is there:
+/// from its size for formats without a header, and from its last fragment for an MP4 in
+/// fragments, which is one whose header doesn't count the frames.
 pub async fn duration_from_header(file_path: &str) -> Option<f64> {
     let mut cmd = Command::new("ffprobe");
-    cmd.args(["-v", "error", "-show_entries", "format=format_name"])
-        .args(["-of", "default=noprint_wrappers=1:nokey=1", file_path]);
+    cmd.args(["-v", "error", "-show_entries"])
+        .args(["format=format_name,duration:stream=nb_frames"])
+        .args(["-of", "default=noprint_wrappers=1", file_path]);
     let output = run_probe(cmd, PROBE_TIMEOUT).await.ok()?;
-    let format = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() || !(format.contains("mp4") || format.contains("matroska")) {
-        return None;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+    let counts_frames = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("nb_frames="))
+        .any(|count| count.parse::<u64>().is_ok());
+
+    let format = value("format_name=")?;
+    if format.contains("matroska") || (format.contains("mp4") && counts_frames) {
+        parse_duration(value("duration=")?.as_bytes()).ok()
+    } else {
+        None
     }
-    get_video_duration(file_path).await.ok()
 }
 
 /// Reads FFmpeg's media clock from a line of its output, in seconds: `out_time=` from

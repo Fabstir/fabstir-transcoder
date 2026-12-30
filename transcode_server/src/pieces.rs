@@ -305,8 +305,7 @@ pub(crate) async fn replace_list_with_film(
 
     // The node bills by length and progress, and can prove nothing without them. A
     // download that showed neither could outlast the time a session has between proofs.
-    let mut duration = list.duration;
-    crate::set_source_duration(task_id, duration.unwrap_or(0.0));
+    crate::set_listed_duration(task_id, list.duration.unwrap_or(0.0));
     shared::update_download_progress(task_id, 0, count);
 
     let started = std::time::Instant::now();
@@ -320,9 +319,9 @@ pub(crate) async fn replace_list_with_film(
         let bytes = bytes?;
         writer = blocking(move || writer.add(&bytes).map(|()| writer)).await?;
         fetched += 1;
-        if fetched == 1 && duration.is_none() {
-            duration = duration_from_header(path).await;
-            crate::set_source_duration(task_id, duration.unwrap_or(0.0));
+        if fetched == 1 {
+            let measured = duration_from_header(path).await;
+            crate::set_source_duration(task_id, measured.unwrap_or(0.0));
         }
         shared::update_download_progress(task_id, fetched, count);
         if fetched % 100 == 0 || fetched == count {

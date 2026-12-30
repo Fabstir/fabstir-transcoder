@@ -182,32 +182,32 @@ pub fn sample_uncompressed_video() -> &'static [u8] {
     &SAMPLE
 }
 
+fn ten_seconds(output_options: &[&str], ext: &str) -> Vec<u8> {
+    let source = "testsrc2=duration=10:size=320x240:rate=25";
+    let mut args = vec!["-f", "lavfi", "-i", source, "-c:v", "libx264", "-g", "25"];
+    args.extend(["-b:v", "2M", "-minrate", "2M", "-maxrate", "2M"]);
+    args.extend(["-bufsize", "1M"]);
+    args.extend(output_options);
+    generate(&args, ext)
+}
+
 /// Ten seconds of MP4 as most films for streaming are: the length comes first. Several
 /// chunks long.
 pub fn sample_with_its_header_first() -> &'static [u8] {
-    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| {
-        generate(
-            &[
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=duration=10:size=320x240:rate=25",
-                "-c:v",
-                "libx264",
-                "-b:v",
-                "2M",
-                "-minrate",
-                "2M",
-                "-maxrate",
-                "2M",
-                "-bufsize",
-                "1M",
-                "-movflags",
-                "+faststart",
-            ],
-            "mp4",
-        )
-    });
+    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| ten_seconds(&["-movflags", "+faststart"], "mp4"));
+    &SAMPLE
+}
+
+/// The same in fragments: nothing at the start says how many are to come.
+pub fn sample_in_fragments() -> &'static [u8] {
+    static SAMPLE: Lazy<Vec<u8>> =
+        Lazy::new(|| ten_seconds(&["-movflags", "frag_keyframe+empty_moov"], "mp4"));
+    &SAMPLE
+}
+
+/// The same as Matroska.
+pub fn sample_matroska() -> &'static [u8] {
+    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| ten_seconds(&[], "mkv"));
     &SAMPLE
 }
 

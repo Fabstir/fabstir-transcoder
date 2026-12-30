@@ -87,6 +87,8 @@ struct JobRecord {
     /// Seconds, or 0.0 until the source has been probed. What the source claims, so
     /// only an estimate: the result carries the length that was really encoded.
     source_duration: f64,
+    /// Whether that came from the film, and not from the list of its pieces.
+    duration_measured: bool,
     cancel_requested: bool,
     /// Wakes the job's supervisor. It stays set if nothing is waiting yet.
     cancel_signal: Arc<tokio::sync::Notify>,
@@ -123,6 +125,16 @@ fn set_source_duration(task_id: &str, duration: f64) {
     }
     if let Some(record) = job_records().get_mut(task_id) {
         record.source_duration = duration;
+        record.duration_measured = true;
+    }
+}
+
+/// The length the uploader's app gave. Nobody checks it, so the node doesn't bill by it.
+fn set_listed_duration(task_id: &str, duration: f64) {
+    if let Some(record) = job_records().get_mut(task_id) {
+        if !record.duration_measured {
+            record.source_duration = duration;
+        }
     }
 }
 
@@ -378,6 +390,14 @@ async fn record_failure(task_id: &str, failure: JobFailure) {
         task_id, failure.status_code, failure.reason
     );
     FAILED.lock().await.insert(task_id.to_string(), failure);
+}
+
+/// Ask this before `job_status`, never after: a job can measure its film in between, and
+/// the length from the list must not go out as a measured one.
+fn duration_measured(task_id: &str) -> bool {
+    job_records()
+        .get(task_id)
+        .is_some_and(|record| record.duration_measured)
 }
 
 /// What `GetTranscoded` reports, as (status_code, metadata, duration). Any
@@ -975,6 +995,7 @@ async fn process_single_job(
                     .map(|out| out.encoded_duration)
                     .fold(0.0, f64::max);
                 let held_duration = result_duration(longest_held, source_duration);
+                set_source_duration(&task_id, held_duration);
                 for out in &pending {
                     if out.is_hls {
                         let _ = fs::remove_dir_all(held_output_path(out));
@@ -1042,6 +1063,7 @@ async fn process_single_job(
 
     let mut transcoded = TRANSCODED.lock().await;
     let result_duration = result_duration(encoded_duration, source_duration);
+    set_source_duration(&task_id, result_duration);
     transcoded.insert(task_id.clone(), (transcoded_json, result_duration));
     drop(transcoded);
 
@@ -1271,6 +1293,7 @@ impl TranscodeService for TranscodeServiceHandler {
         request: Request<GetTranscodedRequest>,
     ) -> Result<Response<GetTranscodedResponse>, Status> {
         let task_id = &request.get_ref().task_id;
+        let measured = duration_measured(task_id);
         let (status_code, metadata, duration) = job_status(task_id).await;
 
         let progress = shared::calculate_overall_progress(task_id);
@@ -1280,6 +1303,7 @@ impl TranscodeService for TranscodeServiceHandler {
             metadata,
             progress,
             duration,
+            duration_measured: measured,
         };
 
         Ok(Response::new(response))
@@ -1368,6 +1392,8 @@ struct GetTranscodedResponseWrapper {
     metadata: String,
     progress: i32,
     duration: f64,
+    #[serde(rename = "durationMeasured")]
+    duration_measured: bool,
 }
 
 impl From<transcode::GetTranscodedResponse> for GetTranscodedResponseWrapper {
@@ -1377,6 +1403,7 @@ impl From<transcode::GetTranscodedResponse> for GetTranscodedResponseWrapper {
             metadata: response.metadata,
             progress: response.progress,
             duration: response.duration,
+            duration_measured: response.duration_measured,
         }
     }
 }
@@ -1391,6 +1418,7 @@ struct StatusResponse {
 impl RestHandler {
     async fn get_transcoded(&self, task_id: String) -> Result<impl warp::Reply, warp::Rejection> {
         // Retrieve the status and the progress for the given task ID.
+        let measured = duration_measured(&task_id);
         let (status_code, metadata, duration) = job_status(&task_id).await;
 
         let progress = shared::calculate_overall_progress(&task_id);
@@ -1401,6 +1429,7 @@ impl RestHandler {
             metadata,
             progress,
             duration,
+            duration_measured: measured,
         };
 
         Ok(warp::reply::json(&response))
@@ -2550,6 +2579,7 @@ mod tests {
             metadata: String::new(),
             progress: 100,
             duration: 99.5,
+            duration_measured: true,
         };
         assert_eq!(wrapper.duration, 99.5);
     }
@@ -3021,8 +3051,9 @@ mod tests {
 
     use crate::test_support::{
         cut_into_pieces, fresh_cid, have_ffmpeg, outputs_containing, portal, sample_audio,
-        sample_claiming_to_last, sample_slow_to_encode, sample_uncompressed_video, sample_video,
-        sample_with_its_header_first, sources_containing, Fault, FilmInPieces, UPLOAD_TEST_LOCK,
+        sample_claiming_to_last, sample_in_fragments, sample_matroska, sample_slow_to_encode,
+        sample_uncompressed_video, sample_video, sample_with_its_header_first, sources_containing,
+        Fault, FilmInPieces, UPLOAD_TEST_LOCK,
     };
 
     const SMALL: &str =
@@ -4469,7 +4500,7 @@ mod tests {
 
     /// Runs a job whose last piece is held back for a while, and returns what it reports
     /// once all the others are in, and every progress seen until the end.
-    async fn watch_download(cut: &FilmInPieces) -> ((i32, f64), Vec<i32>, JobEnd) {
+    async fn watch_download(cut: &FilmInPieces) -> ((i32, f64, bool), Vec<i32>, JobEnd) {
         let _uploads = UPLOAD_TEST_LOCK.lock().await;
         let (source, pieces) = serve_film(cut);
         let last = pieces.last().unwrap();
@@ -4493,12 +4524,13 @@ mod tests {
             ),
         ));
         let expected = ((pieces.len() - 1) * 10 / pieces.len()) as i32;
-        let mut during = (0, 0.0);
+        let mut during = (0, 0.0, false);
         let mut seen = Vec::new();
         while !job.is_finished() {
             let progress = shared::calculate_overall_progress(&id);
             if portal().requests_for(last) == 1 && during.0 != expected {
-                during = (progress, job_status(&id).await.2);
+                let measured = duration_measured(&id);
+                during = (progress, job_status(&id).await.2, measured);
             }
             seen.push(progress);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4528,10 +4560,11 @@ mod tests {
 
         let (during, seen, end) = watch_download(&cut).await;
 
-        assert_eq!(during, (((count - 1) * 10 / count) as i32, 3.5));
+        assert_eq!(during, (((count - 1) * 10 / count) as i32, 3.5, false));
         assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{:?}", seen);
         assert_eq!((end.status_code, end.progress), (200, 100));
         assert!((end.duration - 3.0).abs() < 0.2, "billed as measured");
+        assert!(duration_measured(&end.id));
     }
 
     /// Until S5.js lists the length, most films still say it at their start.
@@ -4540,11 +4573,64 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let cut = cut_into_pieces(sample_with_its_header_first(), 0, 1);
-        assert!(cut.pieces.len() > 2);
+        for film in [sample_with_its_header_first(), sample_matroska()] {
+            let mut cut = cut_into_pieces(film, 0, 1);
+            assert!(cut.pieces.len() > 2);
+            // Nobody checks what the uploader's app says, so the film has the last word.
+            let text = String::from_utf8(cut.list.clone()).unwrap();
+            cut.list = text.replacen('{', r#"{"duration":7200,"#, 1).into_bytes();
+            let (during, _, end) = watch_download(&cut).await;
+            assert!((during.1 - 10.0).abs() < 0.2 && during.2, "{:?}", during);
+            assert_eq!(end.status_code, 200, "{}", end.metadata);
+        }
+    }
+
+    /// All that ffprobe can find in the first piece is the length of that piece.
+    #[tokio::test]
+    async fn test_the_first_fragments_of_a_film_are_not_its_length() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let cut = cut_into_pieces(sample_in_fragments(), 0, 1);
         let (during, _, end) = watch_download(&cut).await;
-        assert!((during.1 - 10.0).abs() < 0.2, "{:?}", during);
-        assert_eq!(end.status_code, 200, "{}", end.metadata);
+        assert!(during.0 > 0);
+        assert_eq!((during.1, during.2), (0.0, false));
+        assert!((end.duration - 10.0).abs() < 0.3, "{}", end.duration);
+        assert!(duration_measured(&end.id));
+    }
+
+    /// The node bills on the strength of this field, by this name.
+    #[tokio::test]
+    async fn test_the_status_says_whether_the_duration_was_measured() {
+        let id = fresh_task_id();
+        register_job(&id);
+        set_listed_duration(&id, 7200.0);
+        assert_eq!(
+            (job_status(&id).await.2, duration_measured(&id)),
+            (7200.0, false)
+        );
+        set_source_duration(&id, 600.0);
+        assert_eq!(
+            (job_status(&id).await.2, duration_measured(&id)),
+            (600.0, true)
+        );
+        set_listed_duration(&id, 7200.0);
+        set_source_duration(&id, 0.0);
+        assert_eq!(
+            (job_status(&id).await.2, duration_measured(&id)),
+            (600.0, true)
+        );
+        assert!(!duration_measured("no such task"));
+
+        let reply = GetTranscodedResponseWrapper::from(GetTranscodedResponse {
+            duration: 600.0,
+            duration_measured: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::to_value(reply).unwrap()["durationMeasured"],
+            true
+        );
     }
 
     /// For a format without a header, ffprobe guesses from the size of the file, and only

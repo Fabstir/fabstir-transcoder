@@ -48,7 +48,7 @@ curl -X POST \
 # 5. Poll for completion
 curl "http://localhost:8000/get_transcoded/550e8400-..." \
   -H "Authorization: Bearer <JWT_TOKEN>"
-# => {"status_code":200,"metadata":"[...]","progress":100,"duration":125.5}
+# => {"status_code":200,"metadata":"[...]","progress":100,"duration":125.5,"durationMeasured":true}
 ```
 
 ---
@@ -242,7 +242,8 @@ Authorization: Bearer <JWT_TOKEN>
   "status_code": 200,
   "metadata": "[{\"id\":33,\"label\":\"1080p\",\"ext\":\"mp4\",\"vcodec\":\"av1_nvenc\",\"cid\":\"s5://bafkqaa...\"}]",
   "progress": 100,
-  "duration": 125.5
+  "duration": 125.5,
+  "durationMeasured": true
 }
 ```
 
@@ -297,6 +298,7 @@ GET /get_transcoded/{task_id}  -> progress: 100, duration: 125.5, metadata: "[..
 
 - Poll until `status_code != 200` (failed) or `progress == 100` (finished). Check `status_code` first, because `progress` is not meaningful on a failed job.
 - `duration` is `0.0` until the source has been downloaded and probed (a [film in pieces](#films-in-pieces) can report it sooner). It then holds still until the job finishes, when it becomes the measured length. For an honest file the two differ by milliseconds. A real difference is logged as `DURATION MISMATCH`.
+- `durationMeasured` is `true` once `duration` comes from the film itself: its header, or the finished output. It is `false` while `duration` is `0.0`, or only what the uploader's app put in a [list of pieces](#films-in-pieces), which nobody checks. In gRPC it is `duration_measured`.
 - `metadata` is `"Transcoding in progress"` (a plain string, not JSON) until the job completes
 
 #### Failed Jobs
@@ -315,7 +317,8 @@ A non-200 `status_code` is final, so stop polling and don't expect the job to re
   "status_code": 400,
   "metadata": "Invalid source CID",
   "progress": 0,
-  "duration": 0.0
+  "duration": 0.0,
+  "durationMeasured": false
 }
 ```
 
@@ -395,6 +398,7 @@ message GetTranscodedResponse {
     string metadata = 2;
     int32 progress = 3;
     double duration = 4;
+    bool duration_measured = 5;
 }
 ```
 
@@ -468,7 +472,7 @@ A film too large for one S5 upload is stored as several encrypted pieces and a s
 - Pieces are downloaded `PIECES_AT_ONCE` at a time (default: 3) through `/api/locations`, like any encrypted source. Each is checked against its size and BLAKE3 hash, and one that fails is fetched again on its own, up to 5 times.
 - Pieces are held in memory (up to 32 MiB each, `PIECES_AT_ONCE` of them per job) and decrypted straight onto the film, so a film needs its own size in disk space, not twice that. An encrypted source stored as one file still needs twice its size while it is being decrypted.
 - The download is the first 10% of the job's progress, counted in pieces and not in time. Transcoding is the other 90%. For all other sources, progress only counts transcoding.
-- `duration` is reported from the start of the download if the list has the optional field `duration` (seconds). Otherwise it is read from the first piece, which works for Matroska and for MP4 files with their header first. If neither works it stays `0.0` until the whole film is there.
+- `duration` is reported from the start of the download if the list has the optional field `duration` (seconds), with `durationMeasured` `false`. The length in the film's own header replaces it after the first piece, for Matroska and for MP4 files with their header first. For other files, MP4s in fragments included, the length is measured once the whole film is there.
 - A download of a very large film can take many hours, so allow for it in `JOB_DEADLINE_SECS` and in client timeouts.
 
 ### GPU Acceleration

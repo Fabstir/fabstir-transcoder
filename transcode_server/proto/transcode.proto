@@ -31,4 +31,6 @@ message GetTranscodedResponse {
     string metadata = 2;
     int32 progress = 3;
     double duration = 4;
+    // False while `duration` is only what a list of pieces says, or not known yet.
+    bool duration_measured = 5;
 }
