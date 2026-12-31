@@ -110,12 +110,15 @@ fn upload_with_retries(
 ) -> std::result::Result<(), UploadError> {
     let mut upload_url: Option<String> = None;
     let mut attempt = 0;
+    // Whether an attempt has already been counted against the current upload.
+    let mut counted = false;
     loop {
         let failure = match &upload_url {
             None => match client.create_with_metadata(create_url, path, metadata.clone()) {
                 Ok(url) => {
                     println!("upload_url2 = {}", &url);
                     upload_url = Some(url);
+                    counted = false;
                     continue;
                 }
                 Err(e) if is_permanent(&e) => return Err(UploadError::Create(e)),
@@ -126,6 +129,12 @@ fn upload_with_retries(
                 // The server has forgotten it, so all that's left is to start again.
                 Err(tus_client::Error::NotFoundError) => {
                     upload_url = None;
+                    if counted {
+                        // The S5 bridge drops an upload it has refused, so this is
+                        // still the failure that was counted and waited for.
+                        println!("The server dropped the failed upload; starting a new one");
+                        continue;
+                    }
                     UploadError::Upload(tus_client::Error::NotFoundError)
                 }
                 Err(e) if is_permanent(&e) => return Err(UploadError::Upload(e)),
@@ -134,6 +143,7 @@ fn upload_with_retries(
         };
 
         attempt += 1;
+        counted = true;
         if attempt >= UPLOAD_ATTEMPTS {
             return Err(failure);
         }
@@ -543,6 +553,37 @@ mod tests {
         let uploads = portal.uploads();
         assert_eq!(uploads.len(), before + 2);
         assert_eq!(uploads.last().unwrap().data, file);
+    }
+
+    /// Finding that a refused upload is gone is part of the same failure, so it must not
+    /// use up an attempt of its own.
+    #[tokio::test]
+    async fn test_a_refused_upload_that_was_dropped_costs_one_attempt() {
+        let portal = portal();
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let (path, file) = six_mib_file("dropped.mp4");
+        portal.fail_next_patches(vec![UploadFault::Drop; UPLOAD_ATTEMPTS as usize - 1]);
+
+        let result = upload_video_s5(&path).await;
+        portal.clear_patch_faults();
+
+        result.unwrap();
+        assert_eq!(portal.uploads().last().unwrap().data, file);
+    }
+
+    #[tokio::test]
+    async fn test_uploads_that_are_always_dropped_still_come_to_an_end() {
+        let portal = portal();
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let (path, _) = six_mib_file("always_dropped.mp4");
+        let before = portal.uploads().len();
+        portal.fail_next_patches(vec![UploadFault::Drop; UPLOAD_ATTEMPTS as usize + 3]);
+
+        let result = upload_video_s5(&path).await;
+        portal.clear_patch_faults();
+
+        assert!(result.is_err());
+        assert_eq!(portal.uploads().len(), before + UPLOAD_ATTEMPTS as usize);
     }
 
     #[tokio::test]

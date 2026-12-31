@@ -279,12 +279,15 @@ pub enum UploadFault {
     HangUp,
     /// Answer 204, having kept only this many bytes of the chunk.
     KeepOnly(usize),
+    /// Answer 503 and forget the upload, as the S5 bridge does when its portal is busy.
+    Drop,
 }
 
 #[derive(Default, Clone)]
 pub struct Upload {
     pub length: usize,
     pub data: Vec<u8>,
+    dropped: bool,
 }
 
 #[derive(Default)]
@@ -389,13 +392,14 @@ impl Portal {
                             .unwrap_or(0);
                         state.uploads.push(Upload {
                             length,
-                            data: Vec::new(),
+                            ..Default::default()
                         });
                         let id = state.uploads.len() - 1;
                         reply_status(201, &format!("Location: {}/upload/{}\r\n", base, id), b"")
                     }
                 }
             }
+            (_, Some(id)) if state.uploads[id].dropped => reply_status(404, "", b""),
             ("HEAD", Some(id)) => {
                 let upload = &state.uploads[id];
                 reply_status(
@@ -415,6 +419,10 @@ impl Portal {
                 match state.patch_faults.pop_front() {
                     Some(UploadFault::Status(code)) => reply_status(code, "", b""),
                     Some(UploadFault::HangUp) => return,
+                    Some(UploadFault::Drop) => {
+                        state.uploads[id].dropped = true;
+                        reply_status(503, "", b"")
+                    }
                     fault => {
                         let upload = &mut state.uploads[id];
                         if offset != upload.data.len() {
@@ -506,6 +514,10 @@ impl Portal {
 
     pub fn fail_next_patches(&self, faults: Vec<UploadFault>) {
         self.state.lock().unwrap().patch_faults.extend(faults);
+    }
+
+    pub fn clear_patch_faults(&self) {
+        self.state.lock().unwrap().patch_faults.clear();
     }
 }
 
