@@ -478,7 +478,7 @@ When `is_encrypted` is `true` (or overridden per-format via the `encrypt` field)
 
 A film too large for one S5 upload is stored as several encrypted pieces and a small encrypted list of them. Nothing changes for the client: `source_cid` is the encrypted CID of the list, and `is_encrypted` is `true`. The transcoder recognises a list by its first bytes, `S5.pro/pieces`, and only accepts version 1 (`S5.pro/pieces1`).
 
-- The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space (`507` if not).
+- The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space (`507` if not). Its space is then reserved, so that films downloading at the same time can't count on the same space.
 - Pieces are downloaded `PIECES_AT_ONCE` at a time (default: 3) through `/api/locations`, like any encrypted source. Each is checked against its size and BLAKE3 hash, and one that fails is fetched again on its own, up to 5 times.
 - Pieces are held in memory (up to 32 MiB each, `PIECES_AT_ONCE` of them per job) and decrypted straight onto the film, so a film needs its own size in disk space, not twice that. An encrypted source stored as one file still needs twice its size while it is being decrypted.
 - The download is the first 10% of the job's progress, counted in pieces and not in time. Transcoding is the other 90%. For all other sources, progress only counts transcoding.

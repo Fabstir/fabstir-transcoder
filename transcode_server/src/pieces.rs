@@ -210,6 +210,24 @@ pub(crate) fn free_space(path: &str) -> Option<u64> {
     disk.f_bavail.checked_mul(disk.f_frsize)
 }
 
+/// Takes the space for a film before any of it is there, so that films downloading side by
+/// side can't each count on the same free space, and run out of it after hours. The file's
+/// length stays as it is. A disk that can't do this is no reason to refuse.
+fn reserve(film: &File, size: u64) -> Result<(), JobFailure> {
+    use rustix::{fs::FallocateFlags, io::Errno};
+    match rustix::fs::fallocate(film, FallocateFlags::KEEP_SIZE, 0, size) {
+        Err(Errno::NOSPC) => {
+            eprintln!("No room to reserve {} bytes for the film", size);
+            Err(JobFailure::no_room())
+        }
+        Err(e) => {
+            eprintln!("Could not reserve space for the film: {}", e);
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
 /// One attempt at a piece, kept in memory: writing it out as well would need twice the
 /// disk traffic of the film.
 fn download_piece(portal_url: &str, piece: &Piece) -> anyhow::Result<Vec<u8>> {
@@ -305,6 +323,8 @@ pub(crate) async fn replace_list_with_film(
         eprintln!("Failed to create a file for a film in pieces: {}", e);
         JobFailure::server("Source could not be stored")
     })?;
+    let size = list.size;
+    let film = blocking(move || reserve(&film, size).map(|()| film)).await?;
     let mut writer = FilmWriter::new(film, &list);
 
     // The node bills by length and progress, and can prove nothing without them. A
@@ -655,6 +675,15 @@ mod tests {
             .add(&cut.pieces[0])
             .unwrap_err();
         assert_eq!(failure.status_code, 507);
+    }
+
+    #[test]
+    fn test_space_that_cannot_be_reserved_is_no_reason_to_refuse() {
+        let device = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert!(reserve(&device, 1000).is_ok());
     }
 
     #[test]

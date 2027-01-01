@@ -4555,6 +4555,34 @@ mod tests {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
+    /// Two films that each fit, but not both, would otherwise both start, and one would
+    /// fail partway, after its customer had paid for some of it.
+    #[tokio::test]
+    async fn test_a_film_takes_all_its_space_before_the_first_piece() {
+        use std::os::unix::fs::MetadataExt;
+        let film = some_film(40 * 262144);
+        let (source, pieces) = serve_film(&cut_into_pieces(&film, 0, 10));
+        // Nothing can be written while the first piece is held back.
+        portal().fail_next(&pieces[0], Fault::UntilRequested("/never".to_string()));
+        let path = source_file_path(source.trim_start_matches("s5://"), true);
+        let stem = path.rsplit('/').next().unwrap().to_string();
+        let job = tokio::spawn(async move { fetch_encrypted(&source).await });
+        let mut reserved = 0;
+        while !job.is_finished() {
+            for name in sources_containing(&stem) {
+                let file = format!("{}{}", crate::test_support::storage().sources, name);
+                if let Ok(file) = std::fs::metadata(file) {
+                    if file.len() == 0 {
+                        reserved = reserved.max(file.blocks() * 512);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(job.await.unwrap().unwrap() == film);
+        assert!(reserved >= film.len() as u64, "{}", reserved);
+    }
+
     #[tokio::test]
     async fn test_a_film_in_pieces_is_put_back_together() {
         let film = some_film(5 * 262144 + 1000);
