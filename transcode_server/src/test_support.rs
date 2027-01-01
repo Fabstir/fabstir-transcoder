@@ -205,6 +205,19 @@ pub fn sample_in_fragments() -> &'static [u8] {
     &SAMPLE
 }
 
+/// What a studio delivers: ProRes, 4:2:2, 10 bits.
+pub fn sample_prores() -> &'static [u8] {
+    static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| {
+        let source = "testsrc2=duration=2:size=128x72:rate=10";
+        let codec = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
+        generate(
+            &[&["-f", "lavfi", "-i", source], &codec[..]].concat(),
+            "mov",
+        )
+    });
+    &SAMPLE
+}
+
 /// The same as Matroska.
 pub fn sample_matroska() -> &'static [u8] {
     static SAMPLE: Lazy<Vec<u8>> = Lazy::new(|| ten_seconds(&[], "mkv"));
@@ -571,4 +584,31 @@ pub fn sample_slow_to_encode() -> &'static [u8] {
         )
     });
     &SAMPLE
+}
+
+static ENCODE_FAILURES: Lazy<Mutex<HashMap<String, usize>>> = Lazy::new(Mutex::default);
+
+/// Makes this many of the job's encodes count as failed, although they worked.
+pub fn fail_next_encodes(task_id: &str, count: usize) {
+    let mut failures = ENCODE_FAILURES.lock().unwrap();
+    failures.insert(task_id.to_string(), count);
+}
+
+pub fn encode_failures_left(task_id: &str) -> usize {
+    ENCODE_FAILURES
+        .lock()
+        .unwrap()
+        .get(task_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub fn take_encode_failure(task_id: &str) -> bool {
+    match ENCODE_FAILURES.lock().unwrap().get_mut(task_id) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    }
 }

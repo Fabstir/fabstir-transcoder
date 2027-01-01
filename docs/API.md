@@ -48,7 +48,7 @@ curl -X POST \
 # 5. Poll for completion
 curl "http://localhost:8000/get_transcoded/550e8400-..." \
   -H "Authorization: Bearer <JWT_TOKEN>"
-# => {"status_code":200,"metadata":"[...]","progress":100,"duration":125.5,"durationMeasured":true}
+# => {"status_code":200,"metadata":"[...]","progress":100,"duration":125.5,"durationMeasured":true,"failedFormats":[]}
 ```
 
 ---
@@ -243,7 +243,8 @@ Authorization: Bearer <JWT_TOKEN>
   "metadata": "[{\"id\":33,\"label\":\"1080p\",\"ext\":\"mp4\",\"vcodec\":\"av1_nvenc\",\"cid\":\"s5://bafkqaa...\"}]",
   "progress": 100,
   "duration": 125.5,
-  "durationMeasured": true
+  "durationMeasured": true,
+  "failedFormats": []
 }
 ```
 
@@ -253,6 +254,7 @@ Authorization: Bearer <JWT_TOKEN>
 | `metadata` | string | JSON array (as string) of transcoded format objects, each with an added `cid` field. Value is `"Transcoding in progress"` while the job is running. |
 | `progress` | int | Overall progress percentage, averaged across all output formats. A running job stays at 99 or below, including while it is being moderated and uploaded. 100 means the job has finished and its result is in `metadata`. |
 | `duration` | float | Media duration in seconds. **While the job runs** it is an estimate: what the source's header claims, available as soon as the source has been downloaded and probed. **Once the job has finished** it is the length really encoded: the longest output delivered, measured from the output itself, so a source can't fake it. A job with only trimmed formats therefore reports the trimmed length. A failed job keeps the estimate. `0.0` means not known: the job is still queued or downloading, or the file couldn't be probed. |
+| `failedFormats` | array | The formats that were asked for and could not be made, each with its `id` and a `reason`: `Encoding failed`, `Upload failed` or `Invalid format`. Empty if there are none. Check it even when `status_code` is `200`, because the job succeeds as long as one format does. In gRPC it is `failed_formats`. |
 
 **Metadata Format (parsed)**
 
@@ -310,7 +312,8 @@ A non-200 `status_code` is final, so stop polling and don't expect the job to re
 | `400` | Bad input. Retrying the same request cannot help. | `Invalid source CID`, `Invalid media formats`, `Invalid list of pieces`, `Unsupported version of the list of pieces` |
 | `499` | Cancelled by a client (see [POST /transcode/{task_id}/cancel](#post-transcodetask_idcancel)). | `Job cancelled` |
 | `404` | This server has no record of the task. It may never have been accepted, it may have ended more than `JOB_RECORD_TTL_SECS` ago, or the server has restarted since. Submit the job again if it is still needed. | `Unknown task` |
-| `500` | Anything else. | `Source download failed`, `Source metadata could not be read`, `Source decryption failed`, `Source could not be stored`, `Not enough disk space for the source`, `All formats failed`, `Job timed out`, `Server configuration error`, `Internal error` |
+| `500` | Anything else. | `Source download failed`, `Source metadata could not be read`, `Source decryption failed`, `Source could not be stored`, `All formats failed`, `Job timed out`, `Server configuration error`, `Internal error` |
+| `507` | This server has no room for a [film in pieces](#films-in-pieces). It may work on another server, or here later. Any other job that runs out of disk space reports `500`. | `Not enough disk space for the source` |
 
 ```json
 {
@@ -318,7 +321,8 @@ A non-200 `status_code` is final, so stop polling and don't expect the job to re
   "metadata": "Invalid source CID",
   "progress": 0,
   "duration": 0.0,
-  "durationMeasured": false
+  "durationMeasured": false,
+  "failedFormats": []
 }
 ```
 
@@ -399,6 +403,12 @@ message GetTranscodedResponse {
     int32 progress = 3;
     double duration = 4;
     bool duration_measured = 5;
+    repeated FailedFormat failed_formats = 6;
+}
+
+message FailedFormat {
+    uint32 id = 1;
+    string reason = 2;
 }
 ```
 
@@ -468,7 +478,7 @@ When `is_encrypted` is `true` (or overridden per-format via the `encrypt` field)
 
 A film too large for one S5 upload is stored as several encrypted pieces and a small encrypted list of them. Nothing changes for the client: `source_cid` is the encrypted CID of the list, and `is_encrypted` is `true`. The transcoder recognises a list by its first bytes, `S5.pro/pieces`, and only accepts version 1 (`S5.pro/pieces1`).
 
-- The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space.
+- The list is checked before anything is downloaded: the sizes have to add up, and the film has to fit the free disk space (`507` if not).
 - Pieces are downloaded `PIECES_AT_ONCE` at a time (default: 3) through `/api/locations`, like any encrypted source. Each is checked against its size and BLAKE3 hash, and one that fails is fetched again on its own, up to 5 times.
 - Pieces are held in memory (up to 32 MiB each, `PIECES_AT_ONCE` of them per job) and decrypted straight onto the film, so a film needs its own size in disk space, not twice that. An encrypted source stored as one file still needs twice its size while it is being decrypted.
 - The download is the first 10% of the job's progress, counted in pieces and not in time. Transcoding is the other 90%. For all other sources, progress only counts transcoding.
@@ -480,7 +490,9 @@ A film too large for one S5 upload is stored as several encrypted pieces and a s
 When `is_gpu` is `true` (or overridden per-format via the `gpu` field):
 - FFmpeg uses NVIDIA NVENC hardware encoders (`av1_nvenc`, `h264_nvenc`, etc.)
 - Requires NVIDIA GPU with CUDA support and nvidia-container-toolkit in Docker
-- **NVENC session limit**: Consumer GPUs support 3–5 concurrent NVENC sessions; professional cards (e.g., A100, L40) have no limit. Set `MAX_CONCURRENT_TRANSCODES` to stay within your GPU's session limit.
+- **NVENC session limit**: Consumer GPUs support 3–5 concurrent NVENC sessions; professional cards (e.g., A100, L40) have no limit. Set `GPU_ENCODES_AT_ONCE` to stay within your GPU's session limit.
+- **Encodes take turns**: `GPU_ENCODES_AT_ONCE` formats are encoded on the GPU at the same time (default: 1, because some virtualised cards fail when two overlap). Jobs take turns format by format, while downloads, uploads and CPU encodes go on. A waiting job reports `200` as usual, with its progress standing still, and its waiting counts towards `JOB_DEADLINE_SECS`.
+- **Failed encodes are repeated**: a format that fails is tried up to three times in all, on the GPU or the CPU. If it still fails it is listed in `failedFormats`.
 
 ### Concurrent Processing
 
@@ -489,7 +501,7 @@ The transcoder processes multiple jobs concurrently, bounded by `MAX_CONCURRENT_
 One job can't stop the others:
 
 - **A failure or panic** ends that job with a `500`, and the next one starts.
-- **A stuck FFmpeg** is killed once its media clock has stood still for `FFMPEG_STALL_TIMEOUT_SECS` (default: 15 minutes). The format fails, and any others carry on.
+- **A stuck FFmpeg** is killed once its media clock has stood still for `FFMPEG_STALL_TIMEOUT_SECS` (default: 15 minutes). The format is tried again, up to three times in all, and any others carry on.
 - **A job stuck anywhere else** is stopped at `JOB_DEADLINE_SECS` (default: 24 hours) and reads as `Job timed out`.
 - **A job nobody is waiting for** can be stopped with [`POST /transcode/{task_id}/cancel`](#post-transcodetask_idcancel).
 - **If the queue or cleanup task dies,** it restarts, and the jobs waiting in the queue stay there.
@@ -498,7 +510,7 @@ One job can't stop the others:
 
 - **Monitoring**: Use `GET /status` to check `active_jobs`, `queued_jobs`, and `max_concurrent`
 - **Load balancing**: For multi-host deployments, poll `/status` on each host and route new jobs to the host with the most available capacity (`max_concurrent - active_jobs`)
-- **GPU limit**: Set `MAX_CONCURRENT_TRANSCODES` at or below your GPU's NVENC session limit (3–5 for consumer cards, unlimited for professional cards)
+- **GPU limit**: Set `GPU_ENCODES_AT_ONCE` at or below your GPU's NVENC session limit (3–5 for consumer cards, unlimited for professional cards)
 
 ### Cache and Garbage Collection
 
@@ -526,7 +538,7 @@ At startup the server creates `PATH_TO_FILE` and `PATH_TO_TRANSCODED_FILE` if ne
 | `preset` | string | No | Encoding preset (e.g., "medium", "slower") |
 | `profile` | string | No | Encoding profile (e.g., "main", "high") |
 | `ch` | int | No | Audio channels (e.g., 2 for stereo) |
-| `vf` | string | No | Video filter string (e.g., "scale=1920x1080"). A chain of these filters only, because others can read files on the server: `scale`, `scale_cuda`, `scale_npp`, `hwupload_cuda`, `hwdownload`, `format`, `fps`, `crop`, `pad`, `setsar`, `setdar`, `transpose`, `hflip`, `vflip`, `yadif`, `bwdif`. |
+| `vf` | string | No | Video filter string (e.g., "scale=1920x1080"). Keep the height in a plain `scale=WxH` first: the node and the SDK read the price from it. The transcoder adds `format=yuv420p` itself, so H.264, HEVC, AV1 and VP9 outputs are 8-bit 4:2:0 whatever the source is (HDR sources are not tone-mapped, so their colours can look wrong). It does not if there is already a `format` filter, or one that keeps the picture on the GPU. A chain of these filters only, because others can read files on the server: `scale`, `scale_cuda`, `scale_npp`, `hwupload_cuda`, `hwdownload`, `format`, `fps`, `crop`, `pad`, `setsar`, `setdar`, `transpose`, `hflip`, `vflip`, `yadif`, `bwdif`. |
 | `b_v` | string | No | Video bitrate (e.g., "3.5M", "12M") |
 | `b_a` | string | No | Audio bitrate (e.g., "129k", "1411k") |
 | `c_a` | string | No | Audio codec (alternative to `acodec`) |
@@ -745,6 +757,7 @@ Configure the transcoder via a `.env` file in the `transcode_server/` directory.
 | `TRANSCODED_FILE_SIZE_THRESHOLD` | Transcoded cache cleanup threshold (bytes) | `1000000000` (1 GB) |
 | `GARBAGE_COLLECTOR_INTERVAL` | Cache cleanup interval (seconds) | `3600` (1 hour) |
 | `MAX_CONCURRENT_TRANSCODES` | Maximum number of transcode jobs processed simultaneously | `3` |
+| `GPU_ENCODES_AT_ONCE` | How many formats to encode on the GPU at the same time, across all jobs, from 1 to 64. | `1` |
 | `FFMPEG_STALL_TIMEOUT_SECS` | Kill FFmpeg once its media clock has not moved for this long. `0` turns this off. | `900` (15 minutes) |
 | `JOB_DEADLINE_SECS` | Stop a job that has run for this long since it got a slot. Set it above your longest real job. `0` turns this off. | `86400` (24 hours) |
 | `PIECES_AT_ONCE` | How many pieces of one film to download at the same time, from 1 to 16 (see [Films in Pieces](#films-in-pieces)). | `3` |

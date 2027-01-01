@@ -54,6 +54,16 @@ pub fn update_progress(task_id: &str, format_index: usize, progress: i32) {
     progress_list[format_index] = Some(progress.clamp(0, MAX_RUNNING_PROGRESS));
 }
 
+/// The same, but never lower than it was: a format that is encoded again starts from
+/// nothing, and the node has already billed for what was reported.
+pub fn raise_progress(task_id: &str, format_index: usize, progress: i32) {
+    let reached = progress_map()
+        .get(task_id)
+        .and_then(|formats| formats.get(format_index).copied().flatten())
+        .unwrap_or(0);
+    update_progress(task_id, format_index, progress.max(reached));
+}
+
 /// The job has finished and its result is available: the only way to reach 100.
 pub fn mark_finished(task_id: &str) {
     let mut progress_map = progress_map();

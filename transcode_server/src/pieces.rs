@@ -192,7 +192,11 @@ impl FilmWriter {
                 .write_all(&content[..wanted as usize])
                 .map_err(|e| {
                     eprintln!("Failed to write a film in pieces: {}", e);
-                    JobFailure::server("Source could not be stored")
+                    if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::NOSPC) {
+                        JobFailure::no_room()
+                    } else {
+                        JobFailure::server("Source could not be stored")
+                    }
                 })?;
             self.remaining -= wanted;
         }
@@ -291,7 +295,7 @@ pub(crate) async fn replace_list_with_film(
     if let Some(free) = free_space(path) {
         if list.size > free {
             eprintln!("The film has {} bytes, the disk {} free", list.size, free);
-            return Err(JobFailure::server("Not enough disk space for the source"));
+            return Err(JobFailure::no_room());
         }
     }
 
@@ -636,6 +640,21 @@ mod tests {
             result.unwrap_err(),
             JobFailure::server("Source decryption failed")
         );
+    }
+
+    /// There was room at the start, but another job took it.
+    #[test]
+    fn test_a_disk_that_fills_up_during_the_download_is_reported_as_no_room() {
+        let cut = cut_into_pieces(&vec![7u8; 3 * CHUNK], 0, 1);
+        let list = accepted(parse_list(&cut.list));
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let failure = FilmWriter::new(full, &list)
+            .add(&cut.pieces[0])
+            .unwrap_err();
+        assert_eq!(failure.status_code, 507);
     }
 
     #[test]

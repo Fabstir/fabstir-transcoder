@@ -99,6 +99,13 @@ fn is_nvenc(vcodec: &str) -> bool {
     vcodec.ends_with("_nvenc")
 }
 
+fn uses_gpu(format: &VideoFormat) -> bool {
+    let filters = format.vf.as_deref().unwrap_or_default();
+    format.vcodec.as_deref().is_some_and(is_nvenc)
+        || filters.contains("_cuda")
+        || filters.contains("_npp")
+}
+
 /// Emit `-c:v <vcodec>`, plus `-bf 0` on NVENC.
 ///
 /// **Host workaround, not a preference (2026-07-31).** On the L40S production
@@ -311,13 +318,18 @@ async fn until_deadline<F: std::future::Future>(
     }
 }
 
-async fn kill_stalled_child(mut child: tokio::process::Child, limit: Option<Duration>) -> String {
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
-    format!(
-        "FFmpeg stalled: no progress for {:?}, killed it",
-        limit.unwrap_or_default()
-    )
+/// Until when nobody else may encode on the GPU.
+pub(crate) type GpuTurn = tokio::sync::OwnedSemaphorePermit;
+
+static GPU_TURNS: Lazy<std::sync::Arc<tokio::sync::Semaphore>> = Lazy::new(|| {
+    let at_once = crate::env_u64("GPU_ENCODES_AT_ONCE", 1).clamp(1, 64);
+    std::sync::Arc::new(tokio::sync::Semaphore::new(at_once as usize))
+});
+
+/// Waits for a turn on the GPU, first come first served. `None` only if the semaphore
+/// were closed, which nothing does.
+pub(crate) async fn gpu_turn() -> Option<GpuTurn> {
+    GPU_TURNS.clone().acquire_owned().await.ok()
 }
 
 /// Runs FFmpeg without tying up an async worker, passing each line of its output to
@@ -325,6 +337,17 @@ async fn kill_stalled_child(mut child: tokio::process::Child, limit: Option<Dura
 /// future is dropped, which is how a job past its deadline gets stopped.
 async fn run_ffmpeg_child(
     cmd: Command,
+    stall_limit: Option<Duration>,
+    on_line: impl FnMut(&str),
+) -> Result<ExitStatus, String> {
+    run_child_with_turn(cmd, None, stall_limit, on_line).await
+}
+
+/// The same, holding `turn` until the process has gone, even if this future is dropped
+/// before that.
+async fn run_child_with_turn(
+    cmd: Command,
+    turn: Option<GpuTurn>,
     stall_limit: Option<Duration>,
     mut on_line: impl FnMut(&str),
 ) -> Result<ExitStatus, String> {
@@ -339,6 +362,26 @@ async fn run_ffmpeg_child(
         .stderr
         .take()
         .ok_or_else(|| "ffmpeg has no stderr".to_string())?;
+
+    // A task of its own sees the process out. Dropping `kill` tells it to stop it.
+    let (kill, killed) = tokio::sync::oneshot::channel::<()>();
+    let mut exit = tokio::spawn(async move {
+        let _turn = turn;
+        tokio::select! {
+            status = child.wait() => return status.map_err(|e| format!("ffmpeg wait: {}", e)),
+            _ = killed => {}
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
+        Err("FFmpeg was killed".to_string())
+    });
+    let stalled = || {
+        format!(
+            "FFmpeg stalled: no progress for {:?}, killed it",
+            stall_limit.unwrap_or_default()
+        )
+    };
+
     let mut reader = tokio::io::BufReader::new(stderr);
     let mut watch = StallWatch::new(stall_limit, Instant::now());
 
@@ -347,7 +390,11 @@ async fn run_ffmpeg_child(
     let mut line = Vec::new();
     loop {
         match until_deadline(watch.deadline(), reader.read_until(b'\n', &mut line)).await {
-            None => return Err(kill_stalled_child(child, stall_limit).await),
+            None => {
+                drop(kill);
+                let _ = exit.await;
+                return Err(stalled());
+            }
             Some(Ok(0)) => break,
             Some(Ok(_)) => {
                 let text = String::from_utf8_lossy(&line);
@@ -357,17 +404,18 @@ async fn run_ffmpeg_child(
                 on_line(text.trim_end());
                 line.clear();
             }
-            Some(Err(e)) => {
-                let _ = child.start_kill();
-                return Err(format!("reading ffmpeg output: {}", e));
-            }
+            Some(Err(e)) => return Err(format!("reading ffmpeg output: {}", e)),
         }
     }
 
     // Its output has ended, but it can still be stuck on the way out.
-    match until_deadline(watch.deadline(), child.wait()).await {
-        None => Err(kill_stalled_child(child, stall_limit).await),
-        Some(Ok(status)) => Ok(status),
+    match until_deadline(watch.deadline(), &mut exit).await {
+        None => {
+            drop(kill);
+            let _ = exit.await;
+            Err(stalled())
+        }
+        Some(Ok(status)) => status,
         Some(Err(e)) => Err(format!("ffmpeg wait: {}", e)),
     }
 }
@@ -558,6 +606,43 @@ pub fn validate_format(format: &VideoFormat) -> Result<(), String> {
     Ok(())
 }
 
+/// Encoders whose output is meant for players. Left alone, NVENC refuses most 4:2:2, 4:4:4
+/// and 10-bit sources ("No capable devices found"), and the CPU encoders keep the format,
+/// which most browsers can't show.
+fn encodes_for_players(vcodec: &str) -> bool {
+    is_nvenc(vcodec)
+        || matches!(
+            vcodec,
+            "libx264" | "libx265" | "libaom-av1" | "libsvtav1" | "librav1e"
+        )
+        || vcodec.starts_with("libvpx")
+}
+
+/// The filter a format is encoded with. Unless the request chooses a picture format itself,
+/// the output is 8-bit 4:2:0. That is added here and not in the request, because the node
+/// and the SDK read the price from the request's `vf`, and they can only read it from a
+/// plain `scale=WxH`. Left out where the filter keeps frames on the GPU, which a format
+/// filter can't read.
+fn encode_vf(vf: Option<&str>, vcodec: Option<&str>) -> Option<String> {
+    if !vcodec.is_some_and(encodes_for_players) {
+        return vf.map(str::to_string);
+    }
+    let Some(vf) = vf.filter(|vf| !vf.trim().is_empty()) else {
+        return Some("format=yuv420p".to_string());
+    };
+    let names: Vec<&str> = vf
+        .split(',')
+        .map(|filter| filter.split('=').next().unwrap_or_default().trim())
+        .collect();
+    let on_gpu = names.iter().any(|name| {
+        name.ends_with("_cuda") || name.ends_with("_npp") || name.starts_with("hwupload")
+    });
+    if on_gpu || names.contains(&"format") {
+        return Some(vf.to_string());
+    }
+    Some(format!("{},format=yuv420p", vf))
+}
+
 /// Append the teed keyframe filtergraph + the main-output maps. MUST be emitted
 /// BEFORE the main `-y <output>` (the `-map`s bind to that next output). The encode
 /// branch keeps the requested `format.vf`; the tap branch is sampled then downscaled
@@ -736,7 +821,8 @@ fn build_ffmpeg_command(
     // `do_tap` also requires a foldable `vf` (no graph-injection) and a video codec;
     // a non-foldable `vf` emits no tap → the Phase-5 gate HOLDs the (unscaled,
     // never-published) job.
-    let tap_output = tap_dir.filter(|_| vf_foldable(format.vf.as_deref()) && vcodec.is_some());
+    let vf = encode_vf(format.vf.as_deref(), vcodec);
+    let tap_output = tap_dir.filter(|_| vf_foldable(vf.as_deref()) && vcodec.is_some());
     let do_tap = tap_output.is_some();
     // Tap-only: computed lazily so the sampling env knobs
     // (MODERATION_SAMPLE_INTERVAL_SECS / _KEYFRAME_MAX / _MAX_INTERVAL_SECS) are
@@ -802,7 +888,7 @@ fn build_ffmpeg_command(
     // check lost its `-vf` entirely and silently produced an
     // unscaled rendition.
     if !do_tap && !audio_only {
-        add_arg(&mut cmd, "-vf", format.vf.as_deref());
+        add_arg(&mut cmd, "-vf", vf.as_deref());
     }
     if !audio_only {
         add_arg(&mut cmd, "-minrate", format.minrate.as_deref());
@@ -815,7 +901,7 @@ fn build_ffmpeg_command(
     if let Some(dir) = tap_output {
         std::fs::create_dir_all(dir)
             .map_err(|e| Status::new(Code::Internal, format!("modtap dir: {}", e)))?;
-        append_tap_pre(&mut cmd, format.vf.as_deref(), &fps_str);
+        append_tap_pre(&mut cmd, vf.as_deref(), &fps_str);
     } else if pin_streams && vcodec.is_some() {
         // The tap reads the first video stream, so every published video has to as
         // well. Left to itself FFmpeg takes the biggest, which may not be the first.
@@ -882,14 +968,20 @@ async fn run_ffmpeg(
     let progress_duration = trim_duration(format, total_duration).unwrap_or(total_duration);
     let is_hls = format.hls.unwrap_or(false);
     let mut next_progress_log = 0;
-    let output = run_ffmpeg_child(cmd, ffmpeg_stall_limit(), |line| {
+    // Taken for this one run, so that jobs take turns format by format.
+    let turn = if uses_gpu(format) {
+        gpu_turn().await
+    } else {
+        None
+    };
+    let output = run_child_with_turn(cmd, turn, ffmpeg_stall_limit(), |line| {
         if let Some(progress) = parse_progress(line, progress_duration) {
             let scaled_progress = if is_hls {
                 (progress as f64 * 0.7) as i32
             } else {
                 progress
             };
-            shared::update_progress(task_id, format_index, scaled_progress);
+            shared::raise_progress(task_id, format_index, scaled_progress);
             if progress >= next_progress_log {
                 println!("Progress: format {} at {}%", format.id, progress);
                 next_progress_log = progress + 10;
@@ -909,9 +1001,15 @@ async fn run_ffmpeg(
             format!("FFmpeg exited with status: {}", output),
         ));
     }
+    #[cfg(test)]
+    if crate::test_support::take_encode_failure(task_id) {
+        return Err(Status::new(Code::Internal, "made to fail by a test"));
+    }
 
     Ok(())
 }
+
+const ENCODE_ATTEMPTS: u32 = 3;
 
 /// Asynchronously transcodes a video from a given format to another using ffmpeg,
 /// based on the specified transcoder settings. This function supports optional
@@ -948,8 +1046,12 @@ pub struct LocalOutput {
     pub local_file: LocalFile,
 }
 
-/// Inline produce→publish wrapper — behaviour unchanged. Phase 5 calls produce and
-/// publish separately so the A4 gate can sit between them.
+/// Why a format is missing from a result, for the client.
+pub const ENCODING_FAILED: &str = "Encoding failed";
+pub const UPLOAD_FAILED: &str = "Upload failed";
+
+/// Inline produce→publish wrapper. Phase 5 calls produce and publish separately so the
+/// A4 gate can sit between them. An error says which of the two it was.
 pub async fn transcode_video(
     task_id: String,
     format_index: usize,
@@ -958,7 +1060,7 @@ pub async fn transcode_video(
     is_encrypted: bool,
     is_gpu: bool,
     preview_percent: u32,
-) -> Result<Response<TranscodeVideoResponse>, Status> {
+) -> Result<Response<TranscodeVideoResponse>, (&'static str, Status)> {
     let out = transcode_video_produce(
         task_id,
         format_index,
@@ -970,8 +1072,11 @@ pub async fn transcode_video(
         None,
         false,
     )
-    .await?;
-    transcode_video_publish(out).await
+    .await
+    .map_err(|e| (ENCODING_FAILED, e))?;
+    transcode_video_publish(out)
+        .await
+        .map_err(|e| (UPLOAD_FAILED, e))
 }
 
 /// Transcode (with an optional moderation tap) into local files, WITHOUT uploading.
@@ -1025,7 +1130,8 @@ pub async fn transcode_video_produce(
         LocalFile::file(&output_path)
     };
 
-    run_ffmpeg(
+    let mut attempt = 1;
+    while let Err(e) = run_ffmpeg(
         &task_id,
         format_index,
         file_path,
@@ -1036,7 +1142,30 @@ pub async fn transcode_video_produce(
         tap_dir,
         pin_streams,
     )
-    .await?;
+    .await
+    {
+        eprintln!(
+            "Encode of format {} failed, attempt {}/{}: {}",
+            format.id,
+            attempt,
+            ENCODE_ATTEMPTS,
+            e.message()
+        );
+        if attempt == ENCODE_ATTEMPTS || e.code() == Code::InvalidArgument {
+            return Err(e);
+        }
+        // What it left behind must not be taken for part of the next attempt.
+        if is_hls {
+            let _ = tokio::fs::remove_dir_all(&output_path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&output_path).await;
+        }
+        if let Some(dir) = tap_dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        tokio::time::sleep(crate::utils::retry_pause(attempt)).await;
+        attempt += 1;
+    }
 
     let expected_duration = expected_output_length(&format, total_duration);
     let encoded_duration = match measure_output(&file_name, &format.ext, is_hls).await {
@@ -1398,6 +1527,24 @@ mod tests {
         assert!(status.success());
         let ticks = ticks.load(std::sync::atomic::Ordering::SeqCst);
         assert!(ticks >= 10, "the worker was blocked: only {} ticks", ticks);
+    }
+
+    /// A killed encode still has the card for a moment, and the next one must not start
+    /// before it has let go.
+    #[tokio::test]
+    async fn test_a_stopped_encode_keeps_its_turn_until_its_process_has_gone() {
+        let turns = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let turn = turns.clone().acquire_owned().await.unwrap();
+        let mut pid = String::new();
+        let run = run_child_with_turn(shell("echo $$ >&2; exec sleep 30"), Some(turn), None, |l| {
+            pid = l.to_string()
+        });
+        assert!(tokio::time::timeout(SHORT, run).await.is_err());
+        assert!(!pid.is_empty());
+
+        let next = tokio::time::timeout(Duration::from_secs(5), turns.acquire()).await;
+        assert!(next.expect("the turn is never given back").is_ok());
+        assert!(!Path::new(&format!("/proc/{}", pid)).exists());
     }
 
     /// A job that passes its deadline is stopped by dropping it: its FFmpeg must die
@@ -2080,6 +2227,80 @@ mod tests {
     fn value_of<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         let at = args.iter().position(|a| a == name)?;
         args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn test_players_get_a_picture_format_they_can_show_unless_the_request_chose_one() {
+        let nvenc = Some("av1_nvenc");
+        for (vf, expected) in [
+            (
+                Some("scale=1920x1080"),
+                Some("scale=1920x1080,format=yuv420p"),
+            ),
+            (None, Some("format=yuv420p")),
+            (Some(""), Some("format=yuv420p")),
+            (
+                Some("scale=1280x720,format=p010le"),
+                Some("scale=1280x720,format=p010le"),
+            ),
+            (
+                Some("hwupload_cuda,scale_cuda=1280:720"),
+                Some("hwupload_cuda,scale_cuda=1280:720"),
+            ),
+            (Some("scale_npp=1280:720"), Some("scale_npp=1280:720")),
+        ] {
+            assert_eq!(encode_vf(vf, nvenc).as_deref(), expected, "{:?}", vf);
+        }
+        for codec in [
+            "h264_nvenc",
+            "libx264",
+            "libx265",
+            "libaom-av1",
+            "libsvtav1",
+        ] {
+            let codec = Some(codec);
+            assert_eq!(
+                encode_vf(Some("scale=640x360"), codec).as_deref(),
+                Some("scale=640x360,format=yuv420p")
+            );
+        }
+        // A stream that is copied can't be filtered, and others may need what they had.
+        for codec in [Some("copy"), Some("prores_ks"), None] {
+            assert_eq!(
+                encode_vf(Some("scale=640x360"), codec).as_deref(),
+                Some("scale=640x360")
+            );
+            assert_eq!(encode_vf(None, codec), None);
+        }
+    }
+
+    /// Both ways the filter reaches FFmpeg: `-vf`, and the moderation tap's graph.
+    #[test]
+    fn test_the_picture_format_reaches_ffmpeg_with_and_without_the_tap() {
+        crate::test_support::storage();
+        let format = get_video_format_from_str(
+            r#"{"id":1,"ext":"mp4","vcodec":"av1_nvenc","vf":"scale=1280x720"}"#,
+        )
+        .unwrap();
+        let args = |tap: Option<&str>| -> Vec<String> {
+            let name = format!("vf-{}", uuid::Uuid::new_v4());
+            let cmd =
+                build_ffmpeg_command("in.mp4", &name, true, &format, 60.0, tap, true).unwrap();
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            value_of(&args(None), "-vf"),
+            Some("scale=1280x720,format=yuv420p")
+        );
+        let tap = std::env::temp_dir().join(format!("tap-{}", uuid::Uuid::new_v4()));
+        let with_tap = args(Some(tap.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&tap);
+        assert!(value_of(&with_tap, "-filter_complex")
+            .unwrap()
+            .contains("[s]scale=1280x720,format=yuv420p[m]"));
+        assert_eq!(value_of(&with_tap, "-vf"), None);
     }
 
     /// Without `-forced-idr` NVENC turned a whole video into one segment. There is no

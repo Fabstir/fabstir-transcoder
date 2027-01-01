@@ -33,4 +33,11 @@ message GetTranscodedResponse {
     double duration = 4;
     // False while `duration` is only what a list of pieces says, or not known yet.
     bool duration_measured = 5;
+    // Formats that were asked for but aren't in the result.
+    repeated FailedFormat failed_formats = 6;
+}
+
+message FailedFormat {
+    uint32 id = 1;
+    string reason = 2;
 }

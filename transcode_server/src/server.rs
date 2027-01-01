@@ -25,7 +25,7 @@ use utils::{
 mod transcode_video;
 use transcode_video::{
     get_video_format_from_str, transcode_video, transcode_video_produce, transcode_video_publish,
-    validate_format, LocalOutput, TranscodeVideoResponse,
+    validate_format, LocalOutput, TranscodeVideoResponse, ENCODING_FAILED, UPLOAD_FAILED,
 };
 
 mod hls_segment;
@@ -89,6 +89,7 @@ struct JobRecord {
     source_duration: f64,
     /// Whether that came from the film, and not from the list of its pieces.
     duration_measured: bool,
+    failed_formats: Vec<FailedFormat>,
     cancel_requested: bool,
     /// Wakes the job's supervisor. It stays set if nothing is waiting yet.
     cancel_signal: Arc<tokio::sync::Notify>,
@@ -306,6 +307,14 @@ impl JobFailure {
         }
     }
 
+    /// Its own code, because the job can work on another host, or here later.
+    fn no_room() -> Self {
+        JobFailure {
+            status_code: 507,
+            reason: "Not enough disk space for the source",
+        }
+    }
+
     /// A client asked for this, so it's neither its mistake nor a server fault.
     fn cancelled() -> Self {
         JobFailure {
@@ -390,6 +399,32 @@ async fn record_failure(task_id: &str, failure: JobFailure) {
         task_id, failure.status_code, failure.reason
     );
     FAILED.lock().await.insert(task_id.to_string(), failure);
+}
+
+/// A format that was asked for and isn't in the result. The reason goes to clients, so as
+/// in `JobFailure` it's fixed text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct FailedFormat {
+    id: u32,
+    reason: &'static str,
+}
+
+const INVALID_FORMAT: &str = "Invalid format";
+
+fn record_failed_format(task_id: &str, format: &Value, reason: &'static str) {
+    if let Some(record) = job_records().get_mut(task_id) {
+        let id = format["id"].as_u64().unwrap_or(0) as u32;
+        record.failed_formats.push(FailedFormat { id, reason });
+    }
+}
+
+/// Ask this after `job_status`, never before: the last format can fail in between, and a
+/// finished job must not go out with one missing from both lists.
+fn failed_formats(task_id: &str) -> Vec<FailedFormat> {
+    job_records()
+        .get(task_id)
+        .map(|record| record.failed_formats.clone())
+        .unwrap_or_default()
 }
 
 /// Ask this before `job_status`, never after: a job can measure its film in between, and
@@ -790,6 +825,7 @@ async fn process_single_job(
             Ok(str) => str,
             Err(e) => {
                 eprintln!("Error serializing video format: {:?}", e);
+                record_failed_format(&task_id, video_format, INVALID_FORMAT);
                 failed_formats += 1;
                 continue;
             }
@@ -800,6 +836,7 @@ async fn process_single_job(
             Ok(format) => format,
             Err(e) => {
                 eprintln!("Failed to get video format from string: {}", e);
+                record_failed_format(&task_id, video_format, INVALID_FORMAT);
                 failed_formats += 1;
                 continue; // Skip the rest of this loop iteration
             }
@@ -814,7 +851,7 @@ async fn process_single_job(
             )
             .await
             {
-                let transcode_result: Result<Response<TranscodeVideoResponse>, Status> =
+                let transcode_result: Result<Response<TranscodeVideoResponse>, _> =
                     transcode_video(
                         task_id.clone(),
                         index,
@@ -839,6 +876,7 @@ async fn process_single_job(
                                 "Format {} failed with status {}: {}",
                                 index, response.status_code, response.message
                             );
+                            record_failed_format(&task_id, video_format, UPLOAD_FAILED);
                             failed_formats += 1;
                             continue;
                         }
@@ -851,8 +889,9 @@ async fn process_single_job(
                         );
                         transcoded_formats.push(video_format_modified);
                     }
-                    Err(e) => {
+                    Err((reason, e)) => {
                         eprintln!("Error transcoding video: {:?}", e);
+                        record_failed_format(&task_id, video_format, reason);
                         failed_formats += 1;
                         continue;
                     }
@@ -913,6 +952,7 @@ async fn process_single_job(
             }
             Err(e) => {
                 eprintln!("Error producing format {}: {:?}", index, e);
+                record_failed_format(&task_id, video_format, ENCODING_FAILED);
                 failed_formats += 1;
                 if want_tap {
                     // One failed format, which needn't cost the job its scan: the next
@@ -1036,6 +1076,7 @@ async fn process_single_job(
                             "Publish failed with status {}: {}",
                             response.status_code, response.message
                         );
+                        record_failed_format(&task_id, &video_format_value, UPLOAD_FAILED);
                         failed_formats += 1;
                         continue;
                     }
@@ -1045,6 +1086,7 @@ async fn process_single_job(
                 }
                 Err(e) => {
                     eprintln!("Error publishing format: {:?}", e);
+                    record_failed_format(&task_id, &video_format_value, UPLOAD_FAILED);
                     failed_formats += 1;
                     continue;
                 }
@@ -1304,6 +1346,13 @@ impl TranscodeService for TranscodeServiceHandler {
             progress,
             duration,
             duration_measured: measured,
+            failed_formats: failed_formats(task_id)
+                .into_iter()
+                .map(|failed| transcode::FailedFormat {
+                    id: failed.id,
+                    reason: failed.reason.to_string(),
+                })
+                .collect(),
         };
 
         Ok(Response::new(response))
@@ -1394,18 +1443,8 @@ struct GetTranscodedResponseWrapper {
     duration: f64,
     #[serde(rename = "durationMeasured")]
     duration_measured: bool,
-}
-
-impl From<transcode::GetTranscodedResponse> for GetTranscodedResponseWrapper {
-    fn from(response: transcode::GetTranscodedResponse) -> Self {
-        GetTranscodedResponseWrapper {
-            status_code: response.status_code,
-            metadata: response.metadata,
-            progress: response.progress,
-            duration: response.duration,
-            duration_measured: response.duration_measured,
-        }
-    }
+    #[serde(rename = "failedFormats")]
+    failed_formats: Vec<FailedFormat>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1417,22 +1456,25 @@ struct StatusResponse {
 
 impl RestHandler {
     async fn get_transcoded(&self, task_id: String) -> Result<impl warp::Reply, warp::Rejection> {
-        // Retrieve the status and the progress for the given task ID.
-        let measured = duration_measured(&task_id);
-        let (status_code, metadata, duration) = job_status(&task_id).await;
+        Ok(warp::reply::json(&Self::status_reply(&task_id).await))
+    }
 
-        let progress = shared::calculate_overall_progress(&task_id);
+    async fn status_reply(task_id: &str) -> GetTranscodedResponseWrapper {
+        // Retrieve the status and the progress for the given task ID.
+        let measured = duration_measured(task_id);
+        let (status_code, metadata, duration) = job_status(task_id).await;
+
+        let progress = shared::calculate_overall_progress(task_id);
 
         // Construct the response including the progress
-        let response = GetTranscodedResponseWrapper {
+        GetTranscodedResponseWrapper {
             status_code,
             metadata,
             progress,
             duration,
             duration_measured: measured,
-        };
-
-        Ok(warp::reply::json(&response))
+            failed_formats: failed_formats(task_id),
+        }
     }
 }
 
@@ -2580,6 +2622,7 @@ mod tests {
             progress: 100,
             duration: 99.5,
             duration_measured: true,
+            failed_formats: Vec::new(),
         };
         assert_eq!(wrapper.duration, 99.5);
     }
@@ -3050,10 +3093,11 @@ mod tests {
     // ── Whole jobs: real FFmpeg against the fake portal ─────────────────────
 
     use crate::test_support::{
-        cut_into_pieces, fresh_cid, have_ffmpeg, outputs_containing, portal, sample_audio,
-        sample_claiming_to_last, sample_in_fragments, sample_matroska, sample_slow_to_encode,
-        sample_uncompressed_video, sample_video, sample_with_its_header_first, sources_containing,
-        Fault, FilmInPieces, UPLOAD_TEST_LOCK,
+        cut_into_pieces, encode_failures_left, fail_next_encodes, fresh_cid, have_ffmpeg,
+        outputs_containing, portal, sample_audio, sample_claiming_to_last, sample_in_fragments,
+        sample_matroska, sample_prores, sample_slow_to_encode, sample_uncompressed_video,
+        sample_video, sample_with_its_header_first, sources_containing, Fault, FilmInPieces,
+        UPLOAD_TEST_LOCK,
     };
 
     const SMALL: &str =
@@ -3076,6 +3120,17 @@ mod tests {
         client: Box<dyn ModerationClient>,
     ) -> JobEnd {
         let id = fresh_task_id();
+        run_job_as(id, source_cid, formats, is_encrypted, gate, client).await
+    }
+
+    async fn run_job_as(
+        id: String,
+        source_cid: &str,
+        formats: &str,
+        is_encrypted: bool,
+        gate: GateMode,
+        client: Box<dyn ModerationClient>,
+    ) -> JobEnd {
         register_job(&id);
         supervise(
             id.clone(),
@@ -3115,6 +3170,123 @@ mod tests {
         .await
     }
 
+    /// A job whose first `failures` encodes fail. Returns how many of those were used up too.
+    async fn run_job_failing(failures: usize, formats: &str, gate: GateMode) -> (JobEnd, usize) {
+        let id = fresh_task_id();
+        fail_next_encodes(&id, failures);
+        let client = Box::new(StubModerationClient {
+            outcome: ModerationOutcome::Cleared,
+        });
+        let (source, _) = serve_source(sample_video());
+        let end = run_job_as(id.clone(), &source, formats, false, gate, client).await;
+        (end, failures - encode_failures_left(&id))
+    }
+
+    const FAILED: &str = "Encoding failed";
+
+    /// host2's card now and then refuses an encode that works the next time.
+    #[tokio::test]
+    async fn test_a_format_that_fails_twice_is_tried_a_third_time() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let hls = r#"[{"id":1,"ext":"mp4","vcodec":"libx264","vf":"scale=32:32","hls":true}]"#;
+        for (formats, gate) in [
+            (SMALL, GateMode::Off),
+            (hls, GateMode::Off),
+            (SMALL, GateMode::Enforce),
+        ] {
+            let (end, failed) = run_job_failing(2, formats, gate).await;
+            assert_eq!((end.status_code, end.progress, failed), (200, 100, 2));
+            let published: Vec<Value> = serde_json::from_str(&end.metadata).unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(failed_formats(&end.id), vec![]);
+            assert!(outputs_containing(&end.id).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_progress_does_not_fall_when_a_format_is_encoded_again() {
+        let id = fresh_task_id();
+        shared::raise_progress(&id, 0, 60);
+        shared::raise_progress(&id, 0, 5);
+        assert_eq!(shared::calculate_overall_progress(&id), 60);
+        shared::raise_progress(&id, 0, 70);
+        assert_eq!(shared::calculate_overall_progress(&id), 70);
+    }
+
+    /// The client has to hear of a size it asked for and didn't get.
+    #[tokio::test]
+    async fn test_a_format_that_keeps_failing_is_named_in_the_status() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let two = r#"[{"id":7,"ext":"mp4","vcodec":"libx264","vf":"scale=32:32"},
+                      {"id":8,"ext":"mp4","vcodec":"libx264","vf":"scale=16:16"}]"#;
+        for gate in [GateMode::Off, GateMode::Enforce] {
+            let (end, failed) = run_job_failing(3, two, gate).await;
+            assert_eq!((end.status_code, failed), (200, 3));
+            let published: Vec<Value> = serde_json::from_str(&end.metadata).unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0]["id"], 8);
+            let named = FailedFormat {
+                id: 7,
+                reason: FAILED,
+            };
+            assert_eq!(failed_formats(&end.id), vec![named]);
+
+            let reply = RestHandler::status_reply(&end.id).await;
+            let json = serde_json::to_value(reply).unwrap();
+            assert_eq!(json["failedFormats"], json!([{"id": 7, "reason": FAILED}]));
+        }
+        let (end, _) = run_job_failing(9, two, GateMode::Off).await;
+        assert_eq!(end.status_code, 500);
+        let ids: Vec<u32> = failed_formats(&end.id).iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![7, 8]);
+    }
+
+    /// Two encodes at a time make host2's card fail. Here there's no card, so the format
+    /// fails once it gets its turn, which is enough to see when that was.
+    #[tokio::test]
+    async fn test_a_gpu_encode_waits_for_its_turn_and_a_cpu_encode_does_not() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let turn = transcode_video::gpu_turn().await;
+        let (source, _) = serve_source(sample_video());
+        let id = fresh_task_id();
+        let formats = r#"[{"id":5,"ext":"mp4","vcodec":"h264_nvenc"},
+                          {"id":6,"ext":"mp4","vcodec":"libx264","vf":"scale=16:16"}]"#;
+        let (job_id, job_source) = (id.clone(), source.clone());
+        let waiting = tokio::spawn(async move {
+            let client = Box::new(StubModerationClient {
+                outcome: ModerationOutcome::Cleared,
+            });
+            run_job_as(job_id, &job_source, formats, false, GateMode::Off, client).await
+        });
+        assert_eq!(run_job(&source, SMALL).await.status_code, 200);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(failed_formats(&id), vec![], "must not have run yet");
+        let (code, metadata, duration) = job_status(&id).await;
+        assert_eq!((code, metadata.as_str()), (200, "Transcoding in progress"));
+        assert!(duration > 0.0);
+
+        drop(turn);
+        let end = waiting.await.unwrap();
+        assert_eq!(end.status_code, 200);
+        assert_eq!(
+            failed_formats(&id),
+            vec![FailedFormat {
+                id: 5,
+                reason: FAILED
+            }]
+        );
+    }
+
     fn serve_source(bytes: &[u8]) -> (String, String) {
         let cid = fresh_cid();
         let path = format!("/s5/blob/{}", cid);
@@ -3130,21 +3302,22 @@ mod tests {
             .collect()
     }
 
-    /// Height of the video in a blob, using the real ffprobe.
-    fn height_of(bytes: &[u8]) -> u32 {
+    /// What the real ffprobe says of the video in a blob.
+    fn probe_video(bytes: &[u8], entry: &str) -> String {
         let path = std::env::temp_dir().join(format!("probe-{}", Uuid::new_v4()));
         std::fs::write(&path, bytes).unwrap();
         let out = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-            .args(["stream=height", "-of", "csv=p=0"])
+            .args([entry, "-of", "csv=p=0"])
             .arg(&path)
             .output()
             .unwrap();
         let _ = std::fs::remove_file(&path);
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0)
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn height_of(bytes: &[u8]) -> u32 {
+        probe_video(bytes, "stream=height").parse().unwrap_or(0)
     }
 
     #[tokio::test]
@@ -3341,6 +3514,25 @@ mod tests {
             .collect();
         heights.sort();
         assert_eq!(heights, [32, 48]);
+    }
+
+    /// Most browsers can't play 4:2:2 or 10-bit H.264, which is what came out.
+    #[tokio::test]
+    async fn test_a_studio_master_becomes_a_video_that_browsers_play() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let _uploads = UPLOAD_TEST_LOCK.lock().await;
+        let (source, _) = serve_source(sample_prores());
+        for gate in [GateMode::Off, GateMode::Enforce] {
+            let client = Box::new(StubModerationClient {
+                outcome: ModerationOutcome::Cleared,
+            });
+            let end = run_job_with(&source, SMALL, false, gate, client).await;
+            assert_eq!(end.status_code, 200, "{}", end.metadata);
+            let video = portal().uploads().last().unwrap().data.clone();
+            assert_eq!(probe_video(&video, "stream=pix_fmt"), "yuv420p");
+        }
     }
 
     /// Clients treat 100 as finished and don't wait long for the result after it, so
@@ -4493,7 +4685,10 @@ mod tests {
 
         assert_eq!(
             fetch_encrypted(&source).await.unwrap_err(),
-            JobFailure::server("Not enough disk space for the source")
+            JobFailure {
+                status_code: 507,
+                reason: "Not enough disk space for the source",
+            }
         );
         assert_eq!(portal().requests_for(&lookup), 0);
     }
@@ -4622,11 +4817,14 @@ mod tests {
         );
         assert!(!duration_measured("no such task"));
 
-        let reply = GetTranscodedResponseWrapper::from(GetTranscodedResponse {
+        let reply = GetTranscodedResponseWrapper {
+            status_code: 200,
+            metadata: String::new(),
+            progress: 50,
             duration: 600.0,
             duration_measured: true,
-            ..Default::default()
-        });
+            failed_formats: Vec::new(),
+        };
         assert_eq!(
             serde_json::to_value(reply).unwrap()["durationMeasured"],
             true
